@@ -1409,3 +1409,218 @@ fn knowledge_mutations_require_wiki_and_write_access() {
         assert_eq!(fx.wiki_foundation_count(), before);
     }
 }
+
+#[test]
+fn knowledge_tag_mutations_deduplicate_opaque_tags_isolate_specs_and_fold_unicode() {
+    let guest = KnowledgeFixture::new();
+    let hosted = KnowledgeFixture::new();
+
+    let legacy_arch_a = Id::new([0x01; 16]).unwrap();
+    let legacy_arch_b = Id::new([0xfe; 16]).unwrap();
+    let stray_archived = Id::new([0x03; 16]).unwrap();
+    let (canonical_arch_frag, canonical_arch, _) =
+        knowledge_model::tag_record("architecture").unwrap();
+    let expected_arch = BTreeSet::from([legacy_arch_a, legacy_arch_b, canonical_arch])
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let seed_fixture = |fx: &KnowledgeFixture| {
+        let mut frag = canonical_arch_frag.clone();
+        let name_a: faculties::schemas::wiki::TextHandle = frag.put("architecture".to_owned());
+        let name_b: faculties::schemas::wiki::TextHandle = frag.put("Architecture".to_owned());
+        let stray_name: faculties::schemas::wiki::TextHandle = frag.put("archived".to_owned());
+        let aliased_design: faculties::schemas::wiki::TextHandle = frag.put("design".to_owned());
+        frag += entity! { ExclusiveId::force_ref(&legacy_arch_a) @ metadata::name: name_a };
+        frag += entity! { ExclusiveId::force_ref(&legacy_arch_b) @ metadata::name: name_b };
+        frag += entity! { ExclusiveId::force_ref(&stray_archived) @ metadata::name: stray_name };
+        frag += entity! { ExclusiveId::force_ref(&TAG_ARCHIVED_ID) @ metadata::name: aliased_design };
+
+        let author = Id::new([0x30; 16]).unwrap();
+        let (legacy_frag, legacy_rev) = knowledge_model::revision_record(RevisionDraft {
+            title: "Legacy".into(),
+            content: "Body.\n".into(),
+            tags: BTreeSet::from([legacy_arch_b]),
+            predecessors: BTreeSet::new(),
+            author,
+            authored_at: tai_point(1_700_000_001),
+        })
+        .unwrap();
+        let (untagged_frag, untagged_rev) = knowledge_model::revision_record(RevisionDraft {
+            title: "Untagged".into(),
+            content: "Body.\n".into(),
+            tags: BTreeSet::new(),
+            predecessors: BTreeSet::new(),
+            author,
+            authored_at: tai_point(1_700_000_002),
+        })
+        .unwrap();
+        let (bloated_frag, bloated_rev) = knowledge_model::revision_record(RevisionDraft {
+            title: "Bloated".into(),
+            content: "Body.\n".into(),
+            tags: BTreeSet::from([legacy_arch_a, legacy_arch_b, canonical_arch, stray_archived]),
+            predecessors: BTreeSet::new(),
+            author,
+            authored_at: tai_point(1_700_000_003),
+        })
+        .unwrap();
+        let (aliased_frag, aliased_rev) = knowledge_model::revision_record(RevisionDraft {
+            title: "AliasedArchive".into(),
+            content: "Body.\n".into(),
+            tags: BTreeSet::from([TAG_ARCHIVED_ID]),
+            predecessors: BTreeSet::new(),
+            author,
+            authored_at: tai_point(1_700_000_004),
+        })
+        .unwrap();
+        frag += legacy_frag;
+        frag += untagged_frag;
+        frag += bloated_frag;
+        frag += aliased_frag;
+        fx.commit_wiki(frag);
+        fx.maintain_wiki_latest();
+        (legacy_rev, untagged_rev, bloated_rev, aliased_rev)
+    };
+
+    let (legacy_rev, untagged_rev, bloated_rev, aliased_rev) = seed_fixture(&guest);
+    let _ = seed_fixture(&hosted);
+
+    // 1. tag_mint picks one deterministic opaque existing ID.
+    let mint_args = json!({"name": "Architecture"});
+    let g_mint = guest.call_guest(SYM_TAG_MINT, true, &mint_args).unwrap();
+    let h_mint = hosted.call_hosted("knowledge_tag_mint", &mint_args).unwrap();
+    assert_eq!(g_mint, h_mint);
+    assert_eq!(g_mint.text, format!("{expected_arch:x}  architecture\n"));
+
+    // 2. Spec-ID aliasing control: TAG_ARCHIVED_ID is named "design".
+    //    Removing "design" from aliased_rev must refuse (not unarchive!),
+    //    and adding "design" to untagged_rev must mint an ordinary tag (not TAG_ARCHIVED_ID!).
+    let aliased_rm_args = json!({"id": format!("{aliased_rev:x}"), "name": "design"});
+    let g_rm_err = guest
+        .call_guest("erlkonig_knowledge_tag_remove", true, &aliased_rm_args)
+        .unwrap_err();
+    let h_rm_err = hosted
+        .call_hosted("knowledge_tag_remove", &aliased_rm_args)
+        .unwrap_err();
+    assert!(format!("{g_rm_err:#}").contains("unknown tag 'design'"));
+    assert!(format!("{h_rm_err:#}").contains("unknown tag 'design'"));
+
+    let design_add_args = json!({"id": format!("{untagged_rev:x}"), "name": "design"});
+    let g_des = guest
+        .call_guest("erlkonig_knowledge_tag_add", true, &design_add_args)
+        .unwrap();
+    let h_des = hosted
+        .call_hosted("knowledge_tag_add", &design_add_args)
+        .unwrap();
+    guest.maintain_wiki_latest();
+    hosted.maintain_wiki_latest();
+    for (fx, reply) in [(&guest, g_des), (&hosted, h_des)] {
+        let rev = Id::from_hex(reply.text.trim().strip_prefix("revision ").unwrap()).unwrap();
+        fx.storage
+            .with_store(|store, _, _| {
+                let snap = store.snapshot()?;
+                let facts = faculties::storage::stored_facts_complete(&snap, fx.wiki_source)?;
+                let rows = knowledge_model::revision_records(&facts, rev);
+                assert_eq!(rows[0].tags.len(), 1);
+                assert!(!rows[0].tags.contains(&TAG_ARCHIVED_ID));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 3. tag_add on legacy-tagged revision is an idempotent no-op (no duplicate IDs added).
+    let legacy_args = json!({"id": format!("{legacy_rev:x}"), "name": "architecture"});
+    let g_noop = guest
+        .call_guest("erlkonig_knowledge_tag_add", true, &legacy_args)
+        .unwrap();
+    let h_noop = hosted
+        .call_hosted("knowledge_tag_add", &legacy_args)
+        .unwrap();
+    assert_eq!(g_noop, h_noop);
+    assert_eq!(g_noop.text, "already tagged #architecture\n");
+
+    // 4. Unicode case folding: add/mint/remove "Übung" against stored "übung".
+    let u_add = json!({"id": format!("{legacy_rev:x}"), "name": "Übung"});
+    let g_u = guest
+        .call_guest("erlkonig_knowledge_tag_add", true, &u_add)
+        .unwrap();
+    let h_u = hosted.call_hosted("knowledge_tag_add", &u_add).unwrap();
+    assert!(g_u.text.starts_with("revision "));
+    assert!(h_u.text.starts_with("revision "));
+    guest.maintain_wiki_latest();
+    hosted.maintain_wiki_latest();
+    let u_mint = json!({"name": "Übung"});
+    let g_u_mint = guest.call_guest(SYM_TAG_MINT, true, &u_mint).unwrap();
+    let h_u_mint = hosted.call_hosted("knowledge_tag_mint", &u_mint).unwrap();
+    assert_eq!(g_u_mint, h_u_mint);
+    assert!(g_u_mint.text.ends_with("  übung\n"), "got: {}", g_u_mint.text);
+    let g_u_noop = guest
+        .call_guest("erlkonig_knowledge_tag_add", true, &u_add)
+        .unwrap();
+    let h_u_noop = hosted.call_hosted("knowledge_tag_add", &u_add).unwrap();
+    assert_eq!(g_u_noop, h_u_noop);
+    assert_eq!(g_u_noop.text, "already tagged #übung\n");
+    let g_u_rm = guest
+        .call_guest("erlkonig_knowledge_tag_remove", true, &u_add)
+        .unwrap();
+    let h_u_rm = hosted
+        .call_hosted("knowledge_tag_remove", &u_add)
+        .unwrap();
+    assert!(g_u_rm.text.starts_with("revision "));
+    assert!(h_u_rm.text.starts_with("revision "));
+
+    // 5. archive on bloated_rev (carrying only stray_archived) attaches TAG_ARCHIVED_ID,
+    //    restore strips BOTH TAG_ARCHIVED_ID and stray_archived, and tag_remove strips all 3 arch IDs.
+    let bloated_id = format!("{bloated_rev:x}");
+    let arch_args = json!({"id": bloated_id});
+    let g_arch = guest
+        .call_guest("erlkonig_knowledge_archive", true, &arch_args)
+        .unwrap();
+    let h_arch = hosted
+        .call_hosted("knowledge_archive", &arch_args)
+        .unwrap();
+    guest.maintain_wiki_latest();
+    hosted.maintain_wiki_latest();
+    for (fx, reply) in [(&guest, g_arch), (&hosted, h_arch)] {
+        let rev = Id::from_hex(reply.text.trim().strip_prefix("revision ").unwrap()).unwrap();
+        fx.storage
+            .with_store(|store, _, _| {
+                let snap = store.snapshot()?;
+                let facts = faculties::storage::stored_facts_complete(&snap, fx.wiki_source)?;
+                let rows = knowledge_model::revision_records(&facts, rev);
+                assert!(rows[0].tags.contains(&TAG_ARCHIVED_ID));
+                Ok(())
+            })
+            .unwrap();
+    }
+    let g_rest = guest
+        .call_guest("erlkonig_knowledge_restore", true, &arch_args)
+        .unwrap();
+    let h_rest = hosted
+        .call_hosted("knowledge_restore", &arch_args)
+        .unwrap();
+    guest.maintain_wiki_latest();
+    hosted.maintain_wiki_latest();
+    let rm_args = json!({"id": bloated_id, "name": "architecture"});
+    let g_rm = guest
+        .call_guest("erlkonig_knowledge_tag_remove", true, &rm_args)
+        .unwrap();
+    let h_rm = hosted
+        .call_hosted("knowledge_tag_remove", &rm_args)
+        .unwrap();
+    guest.maintain_wiki_latest();
+    hosted.maintain_wiki_latest();
+    for (fx, rest_reply, rm_reply) in [(&guest, g_rest, g_rm), (&hosted, h_rest, h_rm)] {
+        assert!(rest_reply.text.starts_with("revision "));
+        let rev = Id::from_hex(rm_reply.text.trim().strip_prefix("revision ").unwrap()).unwrap();
+        fx.storage
+            .with_store(|store, _, _| {
+                let snap = store.snapshot()?;
+                let facts = faculties::storage::stored_facts_complete(&snap, fx.wiki_source)?;
+                let rows = knowledge_model::revision_records(&facts, rev);
+                assert!(rows[0].tags.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+}

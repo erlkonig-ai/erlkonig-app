@@ -702,7 +702,7 @@ fn tag_ids_named<P: TriblePattern>(
     texts: &HostTexts<'_>,
     wanted: &str,
 ) -> Result<BTreeSet<Id>, String> {
-    let wanted = wanted.trim();
+    let wanted = wanted.trim().to_lowercase();
     let mut ids = BTreeSet::new();
     for (id, handle) in find!(
         (id: Id, handle: TextHandle),
@@ -711,11 +711,50 @@ fn tag_ids_named<P: TriblePattern>(
         if !is_tag_entity(facts, id, handle) {
             continue;
         }
-        if read_text(texts, handle)?.eq_ignore_ascii_case(wanted) {
+        if read_text(texts, handle)?.to_lowercase() == wanted {
             ids.insert(id);
         }
     }
     Ok(ids)
+}
+
+fn is_spec_tag_id(id: Id) -> bool {
+    TAG_SPECS.iter().any(|(spec_id, _)| *spec_id == id)
+}
+
+fn spec_tag_id(normalized: &str) -> Option<Id> {
+    TAG_SPECS
+        .iter()
+        .find_map(|(spec_id, label)| (*label == normalized).then_some(*spec_id))
+}
+
+fn eligible_tag_ids(ids: &BTreeSet<Id>, normalized: &str) -> BTreeSet<Id> {
+    let own_spec = spec_tag_id(normalized);
+    ids.iter()
+        .copied()
+        .filter(|&id| !is_spec_tag_id(id) || own_spec == Some(id))
+        .collect()
+}
+
+fn choose_tag_id(
+    existing: Option<&BTreeSet<Id>>,
+    normalized: &str,
+) -> Result<(Id, Option<Fragment>), String> {
+    if normalized.is_empty() {
+        return Err("Knowledge tag name must not be empty".to_owned());
+    }
+    if let Some(spec_id) = spec_tag_id(normalized) {
+        if existing.is_some_and(|ids| ids.contains(&spec_id)) {
+            return Ok((spec_id, None));
+        }
+        let (record, _, _) = tag_record(normalized)?;
+        return Ok((spec_id, Some(record)));
+    }
+    if let Some(id) = existing.and_then(|ids| ids.iter().copied().find(|&id| !is_spec_tag_id(id))) {
+        return Ok((id, None));
+    }
+    let (record, id, _) = tag_record(normalized)?;
+    Ok((id, Some(record)))
 }
 
 fn tag_record(name: &str) -> Result<(Fragment, Id, String), String> {
@@ -1658,15 +1697,12 @@ fn tool_tag_mint(host: &Host) -> Result<String, String> {
 
     let facts = host.facts(DEFAULT_SCOPE_ID);
     let texts = host.texts();
-    let normalized = name.trim().to_ascii_lowercase();
-    let existing = tag_ids_named(&facts, &texts, &name)?;
-    let id = if let Some(&id) = existing.first() {
-        id
-    } else {
-        let (fragment, id, _) = tag_record(&name)?;
+    let normalized = name.trim().to_lowercase();
+    let existing = tag_ids_named(&facts, &texts, &normalized)?;
+    let (id, record) = choose_tag_id(Some(&existing), &normalized)?;
+    if let Some(fragment) = record {
         host.stage_fragment(DEFAULT_SCOPE_ID, &fragment)?;
-        id
-    };
+    }
     Ok(format!("{id:x}  {normalized}\n"))
 }
 
@@ -2151,7 +2187,7 @@ fn mutate_tags(host: &Host, fixed: Option<&str>, add: bool) -> Result<String, St
     let raw = require_string(host, "id")?;
     let name = match fixed {
         Some(name) => name.to_owned(),
-        None => require_string(host, "name")?.trim().to_ascii_lowercase(),
+        None => require_string(host, "name")?.trim().to_lowercase(),
     };
     if name.is_empty() {
         return Err("tag name cannot be empty".into());
@@ -2166,20 +2202,33 @@ fn mutate_tags(host: &Host, fixed: Option<&str>, add: bool) -> Result<String, St
     if entry.frontier.iter().any(|other| other.tags != head.tags) {
         return Err(conflict("tags"));
     }
-    let mut ids = tag_ids_named(&facts, &host.texts(), &name)?;
+    let existing = tag_ids_named(&facts, &host.texts(), &name)?;
+    let eligible = eligible_tag_ids(&existing, &name);
+    let spec_id = spec_tag_id(&name);
     let mut fragment = Fragment::empty();
-    if ids.is_empty() {
-        if !add {
-            return Err(format!("unknown tag '{name}'"));
-        }
-        let (record, id, _) = tag_record(&name)?;
-        fragment += record;
-        ids.insert(id);
-    }
     let mut tags = head.tags.clone();
     if add {
-        tags.extend(ids);
+        let already_tagged = match spec_id {
+            Some(spec) => tags.contains(&spec),
+            None => !tags.is_disjoint(&eligible),
+        };
+        if !already_tagged {
+            let (tag_id, record) = choose_tag_id(Some(&eligible), &name)?;
+            if let Some(record) = record {
+                fragment += record;
+            }
+            tags.insert(tag_id);
+        }
     } else {
+        let mut ids = eligible;
+        if let Some(spec) = spec_id {
+            if tags.contains(&spec) {
+                ids.insert(spec);
+            }
+        }
+        if ids.is_empty() {
+            return Err(format!("unknown tag '{name}'"));
+        }
         tags.retain(|id| !ids.contains(id));
     }
     // A no-op needs no decision about divergent text.
