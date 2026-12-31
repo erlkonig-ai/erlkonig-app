@@ -281,15 +281,17 @@ fn parse_field<'a>(text: &'a str, prefix: &str) -> &'a str {
 fn relations_guest_person_lifecycle_and_forks_match_hosted() {
     let fx = RelationsFixture::new();
 
-    // Empty collection parity.
-    assert_eq!(
-        fx.call_guest(SYM_LIST, false, &json!({})).unwrap(),
-        fx.call_hosted("relations_list", &json!({})).unwrap()
-    );
-    assert_eq!(
-        fx.call_guest(SYM_ORG_LIST, false, &json!({})).unwrap(),
-        fx.call_hosted("relations_org_list", &json!({})).unwrap()
-    );
+    // Empty collection parity (including limit=0).
+    for args in [json!({}), json!({"limit": 0})] {
+        assert_eq!(
+            fx.call_guest(SYM_LIST, false, &args).unwrap(),
+            fx.call_hosted("relations_list", &args).unwrap()
+        );
+        assert_eq!(
+            fx.call_guest(SYM_ORG_LIST, false, &args).unwrap(),
+            fx.call_hosted("relations_org_list", &args).unwrap()
+        );
+    }
     assert_eq!(
         fx.call_guest(SYM_GROUP_LIST, false, &json!({})).unwrap(),
         fx.call_hosted("relations_group_list", &json!({})).unwrap()
@@ -1382,4 +1384,64 @@ fn relations_guest_compiles_with_default_rust_dep_kit_and_runs() {
         fx.call_hosted("relations_show", &json!({"person": "BAB"}))
             .unwrap()
     );
+}
+
+#[test]
+fn relations_guest_list_truncation_and_zero_limit_match_hosted() {
+    let fx = RelationsFixture::new();
+    for label in ["Ada", "Bea", "Cid"] {
+        fx.call_guest(SYM_ADD, true, &json!({"label": label}))
+            .unwrap();
+    }
+    fx.call_guest(SYM_RETIRE, true, &json!({"person": "Cid"}))
+        .unwrap();
+    for label in ["Alpha GmbH", "Beta AG", "Gamma eV"] {
+        fx.call_guest(SYM_ORG_ADD, true, &json!({"label": label}))
+            .unwrap();
+    }
+    fx.call_guest(SYM_ORG_RETIRE, true, &json!({"organisation": "Gamma eV"}))
+        .unwrap();
+
+    for (sym, hosted, noun) in [
+        (SYM_LIST, "relations_list", "people"),
+        (SYM_ORG_LIST, "relations_org_list", "organisations"),
+    ] {
+        for args in [
+            json!({"limit": 1}),
+            json!({"limit": 2}),
+            json!({"limit": 0}),
+            json!({"filter": "all", "limit": 2}),
+            json!({"filter": "all", "limit": 3}),
+            json!({"filter": "all", "limit": 0}),
+            json!({"filter": "retired", "limit": 0}),
+            json!({"filter": "retired", "limit": 1}),
+        ] {
+            let guest_out = fx.call_guest(sym, false, &args).unwrap();
+            let hosted_out = fx.call_hosted(hosted, &args).unwrap();
+            assert_eq!(guest_out, hosted_out, "{hosted} {args}");
+        }
+        let capped_active = fx.call_guest(sym, false, &json!({"limit": 1})).unwrap();
+        assert!(
+            capped_active
+                .text
+                .ends_with(&format!("(showing 1 of 2 matching {noun}; pass limit=0 for all)\n")),
+            "{}",
+            capped_active.text
+        );
+        let capped_all = fx
+            .call_guest(sym, false, &json!({"filter": "all", "limit": 2}))
+            .unwrap();
+        assert!(
+            capped_all
+                .text
+                .ends_with(&format!("(showing 2 of 3 matching {noun}; pass limit=0 for all)\n")),
+            "{}",
+            capped_all.text
+        );
+        let unlimited = fx
+            .call_guest(sym, false, &json!({"filter": "all", "limit": 0}))
+            .unwrap();
+        assert_eq!(unlimited.text.lines().count(), 3, "{}", unlimited.text);
+        assert!(!unlimited.text.contains("(showing "), "{}", unlimited.text);
+    }
 }
