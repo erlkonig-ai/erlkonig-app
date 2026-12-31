@@ -66,6 +66,7 @@ pub struct StartupControl {
     immune_tier2: Option<crate::runtime::ImmuneTier2Config>,
     discord_live: Option<crate::runtime::DiscordLiveConfig>,
     room_hearing: Option<crate::runtime::RoomHearingConfig>,
+    gaze_reflex: Option<crate::runtime::GazeReflexConfig>,
     periodic_tools: Option<crate::runtime::PeriodicToolsConfig>,
     pub(crate) sync_alert_after: Duration,
     cutover_manifest: Option<std::path::PathBuf>,
@@ -97,6 +98,7 @@ impl StartupControl {
             immune_tier2: None,
             discord_live: None,
             room_hearing: None,
+            gaze_reflex: None,
             periodic_tools: None,
             sync_alert_after: Duration::from_secs(900),
             cutover_manifest: None,
@@ -178,6 +180,14 @@ impl StartupControl {
         self.room_hearing = Some(config); self
     }
     pub(crate) fn room_hearing(&self) -> Option<crate::runtime::RoomHearingConfig> { self.room_hearing.clone() }
+
+    pub fn with_gaze_reflex(mut self, config: crate::runtime::GazeReflexConfig) -> Self {
+        self.gaze_reflex = Some(config);
+        self
+    }
+    pub(crate) fn gaze_reflex(&self) -> Option<crate::runtime::GazeReflexConfig> {
+        self.gaze_reflex.clone()
+    }
 
     pub fn with_discord_live(mut self, config: crate::runtime::DiscordLiveConfig) -> Self {
         self.discord_live = Some(config);

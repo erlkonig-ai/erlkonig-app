@@ -218,6 +218,71 @@ impl EmbeddedNanoTier1Watcher {
     }
 }
 
+/// In-process stateless gaze prober sharing embedded Nano weights (`0` extra VRAM).
+#[derive(Clone)]
+pub(crate) struct EmbeddedNanoGazeProber {
+    slot: WatcherSlot,
+}
+
+impl EmbeddedNanoGazeProber {
+    fn new(slot: WatcherSlot) -> Self {
+        Self { slot }
+    }
+}
+
+impl crate::runtime::GazeProber for EmbeddedNanoGazeProber {
+    fn probe(&self, req: crate::runtime::GazeProbeRequest) -> Result<crate::runtime::GazeProbeResult> {
+        let host = self
+            .slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(host) = host else {
+            return Ok(crate::runtime::GazeProbeResult::Unbound);
+        };
+        if !host.has_gaze_probe() {
+            anyhow::bail!("bound Nano host does not support gaze probing");
+        }
+        let cfg = drive::nano::GazeProbeConfig {
+            attn_width: req.attn_width,
+            attn_height: req.attn_height,
+            max_slot: req.max_slot,
+            attn_min_mass: req.attn_min_mass,
+            attn_min_box3: req.attn_min_box3,
+            attn_min_top9: req.attn_min_top9,
+            presence_min_mass: req.presence_min_mass,
+            novelty_max_cos: req.novelty_max_cos,
+        };
+        let anchor = req
+            .anchor
+            .and_then(|a| a.downcast_ref::<drive::nano::GazeNoveltyAnchor>().cloned());
+        match host.probe_gaze_image(
+            &req.jpeg_bytes,
+            "image/jpeg",
+            &req.cue,
+            cfg,
+            anchor,
+            req.timeout,
+        )? {
+            drive::nano::GazeProbeOutcome::NoveltyHold { max_cos_dist, .. } => {
+                Ok(crate::runtime::GazeProbeResult::NoveltyHold { max_cos_dist })
+            }
+            drive::nano::GazeProbeOutcome::Evaluated {
+                readout, anchor, ..
+            } => Ok(crate::runtime::GazeProbeResult::Evaluated {
+                u: readout.u,
+                v: readout.v,
+                loc_img_mass: readout.loc_img_mass,
+                loc_box3_mass: readout.loc_box3_mass,
+                loc_top9_mass: readout.loc_top9_mass,
+                presence_img_mass: readout.presence_img_mass,
+                should_hold: readout.should_hold,
+                anchor: Arc::new(anchor),
+            }),
+        }
+    }
+}
+
 impl crate::tool_gate::Tier1Watcher for EmbeddedNanoTier1Watcher {
     fn inspect(&self, tool_name: &str, untrusted_text: &str) -> crate::tool_gate::WatchVerdict {
         let host = self
@@ -421,6 +486,9 @@ impl ResidentModel for Nano {
             Arc::new(EmbeddedNanoTier1Watcher::new(self.watcher_slot.clone()))
                 as Arc<dyn crate::tool_gate::Tier1Watcher>
         })
+    }
+    fn gaze_prober(&self) -> Option<Arc<dyn crate::runtime::GazeProber>> {
+        Some(Arc::new(EmbeddedNanoGazeProber::new(self.watcher_slot.clone())))
     }
     fn eager_bind_for_watcher(&self) -> bool {
         self.provision.immune_watcher_eager_bind

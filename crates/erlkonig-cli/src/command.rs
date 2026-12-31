@@ -33,6 +33,7 @@ pub const HELP: &str = "Erlkonig — foreground owner and Faculty client
       [--models-collection blake3:HEX]
       [--discord-live-config ABSOLUTE_JSON_PATH]
       [--room-hearing-config ABSOLUTE_JSON_PATH]
+      [--gaze-reflex-config ABSOLUTE_JSON_PATH]
       [--periodic-tools-config ABSOLUTE_JSON_PATH]
       [--rust-kits-dir ABSOLUTE_PATH]
       [--exclude-builtins NAME[,NAME...]]...
@@ -78,6 +79,7 @@ pub struct Args {
     pub models_collection: Option<erlkonig_core::pile_upgrade::ModelsCollectionHandle>,
     pub discord_live_config: Option<PathBuf>,
     pub room_hearing_config: Option<PathBuf>,
+    pub gaze_reflex_config: Option<PathBuf>,
     pub periodic_tools_config: Option<PathBuf>,
     pub excluded_builtins: BuiltinExclusions,
     pub rust_kits_dir: Option<PathBuf>,
@@ -103,6 +105,7 @@ fn bare(command: Command) -> Args {
         models_collection: None,
         discord_live_config: None,
         room_hearing_config: None,
+        gaze_reflex_config: None,
         periodic_tools_config: None,
         excluded_builtins: BuiltinExclusions::default(),
         rust_kits_dir: None,
@@ -196,6 +199,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
                     | "--models-collection"
                     | "--discord-live-config"
                     | "--room-hearing-config"
+                    | "--gaze-reflex-config"
                     | "--periodic-tools-config"
                     | "--rust-kits-dir"
                     | "--rustc-analyzer"
@@ -343,6 +347,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         .transpose()?;
     let room_hearing_config = options.remove("--room-hearing-config").map(PathBuf::from);
     if room_hearing_config.as_ref().is_some_and(|p| !p.is_absolute()) { bail!("--room-hearing-config must be an absolute path"); }
+    let gaze_reflex_config = options.remove("--gaze-reflex-config").map(PathBuf::from);
+    if gaze_reflex_config.as_ref().is_some_and(|p| !p.is_absolute()) { bail!("--gaze-reflex-config must be an absolute path"); }
     let discord_live_config = options.remove("--discord-live-config").map(PathBuf::from);
     if let Some(path) = &discord_live_config {
         if !path.is_absolute() {
@@ -394,6 +400,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args> {
         models_collection,
         discord_live_config,
         room_hearing_config,
+        gaze_reflex_config,
         periodic_tools_config,
         excluded_builtins,
         rust_kits_dir,

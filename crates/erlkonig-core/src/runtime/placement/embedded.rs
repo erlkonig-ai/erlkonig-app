@@ -51,6 +51,10 @@ pub trait ResidentModel: Send + Sync {
     fn tier1_watcher(&self) -> Option<Arc<dyn crate::tool_gate::Tier1Watcher>> {
         None
     }
+    /// Optional in-process stateless gaze prober sharing this model's weights.
+    fn gaze_prober(&self) -> Option<Arc<dyn crate::runtime::GazeProber>> {
+        None
+    }
     /// Whether the placement worker should bind the model on startup so its
     /// embedded Tier-1 watcher is live before any local resident attaches.
     fn eager_bind_for_watcher(&self) -> bool {

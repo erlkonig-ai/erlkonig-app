@@ -143,6 +143,24 @@ pub struct Status {
     pub room_hearing_reconnects: u64,
     #[serde(default)]
     pub room_hearing_problem: Option<String>,
+    #[serde(default)]
+    pub gaze_reflex_running: bool,
+    #[serde(default)]
+    pub gaze_reflex_state: String,
+    #[serde(default)]
+    pub gaze_reflex_ticks: u64,
+    #[serde(default)]
+    pub gaze_reflex_gotos: u64,
+    #[serde(default)]
+    pub gaze_reflex_holds_attn: u64,
+    #[serde(default)]
+    pub gaze_reflex_holds_static: u64,
+    #[serde(default)]
+    pub gaze_reflex_declined_frames: u64,
+    #[serde(default)]
+    pub gaze_reflex_reconnects: u64,
+    #[serde(default)]
+    pub gaze_reflex_problem: Option<String>,
     /// Number of unexpected stops/restarts of the in-process Discord live worker.
     #[serde(default)]
     pub discord_live_restarts: u64,
@@ -200,6 +218,7 @@ impl Status {
             || !self.codex_delivery_problems.is_empty()
             || self.discord_live_problem.is_some()
             || self.room_hearing_state == "failed"
+            || self.gaze_reflex_state == "failed"
             || self.discord_media.any_failed()
         {
             Some("Attention needed")
@@ -266,6 +285,9 @@ impl Status {
         }
         if self.room_hearing_state == "failed" {
             if let Some(problem) = &self.room_hearing_problem { text.push_str(&format!(" · room hearing: {problem}")); }
+        }
+        if self.gaze_reflex_state == "failed" {
+            if let Some(problem) = &self.gaze_reflex_problem { text.push_str(&format!(" · gaze reflex: {problem}")); }
         }
         for (label, state) in [
             ("discord speech", &self.discord_media.speech),

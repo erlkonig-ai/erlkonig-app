@@ -244,6 +244,11 @@ impl<W> PlacementExecutor<W> {
         self.model.as_ref().and_then(|model| model.tier1_watcher())
     }
 
+    #[cfg(feature = "embedded-drive")]
+    pub(crate) fn embedded_gaze_prober(&self) -> Option<Arc<dyn crate::runtime::GazeProber>> {
+        self.model.as_ref().and_then(|model| model.gaze_prober())
+    }
+
     pub fn new(
         workspace: W,
         workdir: PathBuf,

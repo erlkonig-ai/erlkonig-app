@@ -1123,7 +1123,16 @@ impl ConfigMcp {
                         "room_hearing_utterances":status.room_hearing_utterances,
                         "room_hearing_wakes":status.room_hearing_wakes,
                         "room_hearing_reconnects":status.room_hearing_reconnects,
-                        "room_hearing_problem":status.room_hearing_problem
+                        "room_hearing_problem":status.room_hearing_problem,
+                        "gaze_reflex_running":status.gaze_reflex_running,
+                        "gaze_reflex_state":if status.gaze_reflex_state.is_empty() { "disabled" } else { &status.gaze_reflex_state },
+                        "gaze_reflex_ticks":status.gaze_reflex_ticks,
+                        "gaze_reflex_gotos":status.gaze_reflex_gotos,
+                        "gaze_reflex_holds_attn":status.gaze_reflex_holds_attn,
+                        "gaze_reflex_holds_static":status.gaze_reflex_holds_static,
+                        "gaze_reflex_declined_frames":status.gaze_reflex_declined_frames,
+                        "gaze_reflex_reconnects":status.gaze_reflex_reconnects,
+                        "gaze_reflex_problem":status.gaze_reflex_problem
                 });
                 inspected["runtime"].as_object_mut().expect("runtime object")
                     .extend(room.as_object().expect("room object").clone());

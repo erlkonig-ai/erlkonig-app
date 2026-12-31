@@ -70,6 +70,8 @@ mod workspace_upkeep;
 mod wemm_upkeep;
 pub use wemm_upkeep::{DEFAULT_VOICE_YIELD_QUIET, WemmUpkeepConfig};
 mod discord_live;
+mod gaze_reflex;
+pub use gaze_reflex::{GazeProbeRequest, GazeProbeResult, GazeProber, GazeReflexConfig};
 mod room_hearing;
 pub use room_hearing::RoomHearingConfig;
 mod account_quota;
@@ -304,6 +306,7 @@ impl Runtime {
                 || has_local_mind
                 || control.discord_live().is_some()
                 || control.room_hearing().is_some()
+                || control.gaze_reflex().is_some()
                 || control.wemm_upkeep().is_some()
             {
                 bail!("cutover cannot run with placement, local mind, discord live, room hearing, or wemm upkeep");
@@ -685,6 +688,12 @@ impl Runtime {
         let services = services.with_placement_drain(placement_drain);
         let periodic_tools_cfg = control.periodic_tools();
         let immune_tier2_cfg = control.immune_tier2();
+        #[cfg(feature = "embedded-drive")]
+        let embedded_gaze_prober: Option<Arc<dyn GazeProber>> = placement_executor
+            .as_ref()
+            .and_then(|executor| executor.embedded_gaze_prober());
+        #[cfg(not(feature = "embedded-drive"))]
+        let embedded_gaze_prober: Option<Arc<dyn GazeProber>> = None;
         let mut periodic_key = None;
         let startup_cfg_err = periodic_tools_cfg
             .as_ref()
@@ -920,6 +929,19 @@ impl Runtime {
                 Err(error) => { let _ = app.finish(); return Err(error); }
             };
             app.workers.push(room_hearing::spawn(config, session, app.stop.subscribe(), app.status.clone())?);
+        }
+        if let Some(config) = control.gaze_reflex() {
+            let session = match gaze_reflex::prepare_session(&config, &app.node, &app.shared_storage, writer.id()) {
+                Ok(session) => session,
+                Err(error) => { let _ = app.finish(); return Err(error); }
+            };
+            app.workers.push(gaze_reflex::spawn(
+                config,
+                session,
+                embedded_gaze_prober.clone(),
+                app.stop.subscribe(),
+                app.status.clone(),
+            )?);
         }
         if let Some((discord_cfg, initial_live)) = prepared_discord_live {
             let discord_stop = app.stop.subscribe();
@@ -3765,7 +3787,7 @@ mod tests {
         let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
         let response = client.post(&url).bearer_auth(&token)
             .header("Accept","application/json, text/event-stream")
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                 "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"recovery-test","version":"1"}}}))
             .send().unwrap();
         assert!(response.status().is_success());
@@ -3773,7 +3795,7 @@ mod tests {
         assert!(client.post(&url).bearer_auth(&token)
             .header("Accept","application/json, text/event-stream")
             .header("mcp-session-id",&session).header("mcp-protocol-version","2025-06-18")
-            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .json(&serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
             .send().unwrap().status().is_success());
         let request = |name: &str, arguments: Value| -> Value {
             let response: Value = client.post(&url).bearer_auth(&token)
@@ -4127,6 +4149,785 @@ mod tests {
         app.finish().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(app.status().room_hearing_state, "stopped");
+    }
+
+    #[test]
+    fn runtime_gaze_reflex_live_loopback_goto_absent_novelty_torque_and_inspect() {
+        use crate::pile_upgrade::StartupControl;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws = node.create_workspace(&view, "BodyRoom").unwrap();
+        let workspace = node.config().unwrap().workspace(ws).unwrap().unwrap();
+        node.close().unwrap();
+
+        // Commit initial active body intent on the workspace pile.
+        let init_storage = faculties::storage::Storage::new(
+            layout.default_pile(),
+            Some(layout.default_key()),
+        )
+        .with_collections(workspace.routes.clone());
+        faculties::body::Body::with_storage(init_storage.clone())
+            .set_intent("Look at the acoustic guitar")
+            .unwrap();
+        init_storage.close().unwrap();
+        drop(init_storage);
+
+        // Mock Soma HTTP server serving /camera/calibration, /state, /camera/frame, and recording /motion/goto.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let torque_on = Arc::new(AtomicBool::new(true));
+        let frame_seq = Arc::new(AtomicU64::new(1));
+        let gotos = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let srv_stop_t = Arc::clone(&srv_stop);
+        let torque_t = Arc::clone(&torque_on);
+        let seq_t = Arc::clone(&frame_seq);
+        let gotos_t = Arc::clone(&gotos);
+        let srv_handle = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !srv_stop_t.load(Ordering::Relaxed) {
+                let Ok((mut sock, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let hstr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hstr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = hdr_end {
+                        if raw.len() >= he + content_len { break; }
+                    }
+                }
+                if raw.is_empty() { continue; }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64();
+                let mono_ns = t0.elapsed().as_nanos() as u64 + 1_000_000_000;
+                if method == "GET" && path == "/camera/calibration" {
+                    let body = r#"{"size":[392,224],"fx":260.0,"fy":260.0,"cx":196.0,"cy":112.0,"distortion":[0.0,0.0,0.0,0.0,0.0]}"#;
+                    let resp = format!("HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "GET" && path == "/state" {
+                    let body = format!(
+                        r#"{{"head_pose":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]],"joints":{{"t":{now_s:.6},"body_yaw":0.0,"antennas":[0.0,0.0]}},"torque":{}}}"#,
+                        torque_t.load(Ordering::Relaxed)
+                    );
+                    let resp = format!("HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "GET" && path == "/camera/frame" {
+                    let seq = seq_t.fetch_add(1, Ordering::Relaxed);
+                    let unix_ns = (now_s * 1e9) as i64;
+                    let hdr = format!("1,{seq},{unix_ns},{mono_ns}");
+                    let jpeg = [0xFFu8, 0xD8, 0xFF, 0xD9];
+                    let head = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: image/jpeg
+x-soma-camera-frame: {hdr}
+x-soma-served-mono-ns: {}
+Content-Length: {}
+Connection: close
+
+",
+                        mono_ns + 5_000_000,
+                        jpeg.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&jpeg);
+                } else if method == "POST" && path == "/motion/goto" {
+                    let body_str = &req_str[hdr_end.unwrap_or(req_str.len())..];
+                    let v: serde_json::Value = serde_json::from_str(body_str).expect("valid goto JSON");
+                    gotos_t.lock().unwrap().push(v);
+                    let resp = "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{}";
+                    let _ = sock.write_all(resp.as_bytes());
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+");
+                }
+            }
+        });
+
+        // Scripted prober: call 0 -> positive target off-center (goto), call 1 -> absent (HOLD_ATTN + anchor),
+        // call 2 -> anchor present -> NoveltyHold (HOLD_STATIC), call 3 -> after torque-off anchor cleared -> positive!
+        struct ScriptedProber {
+            calls: AtomicUsize,
+            anchor_seen_after_torque_reset: AtomicBool,
+            phase: AtomicUsize,
+        }
+        impl GazeProber for ScriptedProber {
+            fn probe(&self, req: GazeProbeRequest) -> Result<GazeProbeResult> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(req.cue, "Look at the acoustic guitar");
+                let ph = self.phase.load(Ordering::SeqCst);
+                if ph == 0 {
+                    Ok(GazeProbeResult::Evaluated {
+                        u: 0.70,
+                        v: 0.50,
+                        loc_img_mass: 0.65,
+                        loc_box3_mass: 0.50,
+                        loc_top9_mass: 0.55,
+                        presence_img_mass: Some(0.60),
+                        should_hold: false,
+                        anchor: Arc::new(idx),
+                    })
+                } else if ph == 1 {
+                    if req.anchor.is_some() {
+                        Ok(GazeProbeResult::NoveltyHold { max_cos_dist: 0.02 })
+                    } else {
+                        Ok(GazeProbeResult::Evaluated {
+                            u: 0.50,
+                            v: 0.50,
+                            loc_img_mass: 0.50,
+                            loc_box3_mass: 0.10,
+                            loc_top9_mass: 0.12,
+                            presence_img_mass: Some(0.15),
+                            should_hold: true,
+                            anchor: Arc::new(idx),
+                        })
+                    }
+                } else {
+                    if req.anchor.is_some() {
+                        self.anchor_seen_after_torque_reset.store(true, Ordering::SeqCst);
+                    }
+                    Ok(GazeProbeResult::Evaluated {
+                        u: 0.30,
+                        v: 0.50,
+                        loc_img_mass: 0.68,
+                        loc_box3_mass: 0.52,
+                        loc_top9_mass: 0.58,
+                        presence_img_mass: Some(0.62),
+                        should_hold: false,
+                        anchor: Arc::new(idx),
+                    })
+                }
+            }
+        }
+        let prober = Arc::new(ScriptedProber {
+            calls: AtomicUsize::new(0),
+            anchor_seen_after_torque_reset: AtomicBool::new(false),
+            phase: AtomicUsize::new(0),
+        });
+
+        let mut config: GazeReflexConfig = serde_json::from_value(serde_json::json!({
+            "workspace": "BodyRoom",
+            "soma_url": format!("http://{addr}"),
+            "hz": 20.0,
+            "reconnect_backoff_ms": 50
+        }))
+        .unwrap();
+        config.prober_override = Some(prober.clone());
+
+        let mut app = Runtime::start_controlled(&layout, &StartupControl::new(false).with_gaze_reflex(config)).unwrap();
+        wait_for(&app, |s| s.gaze_reflex_gotos >= 1);
+        let first_goto = gotos.lock().unwrap()[0].clone();
+        assert_eq!(first_goto["basis"]["epoch"], 1);
+        assert!(first_goto["basis"]["capture_mono_ns"].as_u64().unwrap() > 0);
+        assert_eq!(first_goto["max_age_ms"], 500);
+
+        // Phase 1: absent -> HOLD_ATTN then HOLD_STATIC via novelty anchor.
+        prober.phase.store(1, Ordering::SeqCst);
+        wait_for(&app, |s| s.gaze_reflex_holds_attn >= 1 && s.gaze_reflex_holds_static >= 1);
+
+        // Torque-off invalidates settled novelty anchor cleanly.
+        torque_on.store(false, Ordering::SeqCst);
+        wait_for(&app, |s| s.gaze_reflex_state == "holding");
+        let gotos_before_resume = app.status().gaze_reflex_gotos;
+        prober.phase.store(2, Ordering::SeqCst);
+        torque_on.store(true, Ordering::SeqCst);
+        wait_for(&app, |s| s.gaze_reflex_gotos > gotos_before_resume);
+        assert!(
+            !prober.anchor_seen_after_torque_reset.load(Ordering::SeqCst),
+            "torque-off must clear settled novelty anchor before resume"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let pile = std::fs::canonicalize(layout.default_pile()).unwrap();
+            let count = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter(|p| *p == pile)
+                .count();
+            assert_eq!(count, 1, "gaze reflex must borrow the single pile descriptor");
+        }
+        let url = app.status().mcp_url.unwrap();
+        let token = credentials::load(&layout.dir.join("mcp.token")).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gaze-test","version":"1"}}}))
+            .send()
+            .unwrap();
+        assert!(response.status().is_success());
+        let session = response.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        assert!(
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Accept", "application/json, text/event-stream")
+                .header("mcp-session-id", &session)
+                .header("mcp-protocol-version", "2025-06-18")
+                .json(&serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .send()
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let call_resp: serde_json::Value = client
+            .post(&url)
+            .bearer_auth(&token)
+            .header("Accept", "application/json, text/event-stream")
+            .header("mcp-session-id", &session)
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"config_inspect","arguments":{}}}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let inspected: serde_json::Value = serde_json::from_str(
+            call_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inspected["runtime"]["gaze_reflex_running"], true);
+        assert!(inspected["runtime"]["gaze_reflex_gotos"].as_u64().unwrap() >= 2);
+        assert!(inspected["runtime"]["gaze_reflex_holds_attn"].as_u64().unwrap() >= 1);
+        assert!(inspected["runtime"]["gaze_reflex_holds_static"].as_u64().unwrap() >= 1);
+        assert!(inspected["runtime"]["gaze_reflex_problem"].is_null());
+
+        app.finish().unwrap();
+        srv_stop.store(true, Ordering::Relaxed);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_gaze_reflex_post_inference_rest_blocks_goto_and_clears_anchor() {
+        use crate::pile_upgrade::StartupControl;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws = node.create_workspace(&view, "RaceRoom").unwrap();
+        let workspace = node.config().unwrap().workspace(ws).unwrap().unwrap();
+        node.close().unwrap();
+
+        let init_storage = faculties::storage::Storage::new(
+            layout.default_pile(),
+            Some(layout.default_key()),
+        )
+        .with_collections(workspace.routes.clone());
+        faculties::body::Body::with_storage(init_storage.clone())
+            .set_intent("Look at the lamp")
+            .unwrap();
+        init_storage.close().unwrap();
+        drop(init_storage);
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let frame_seq = Arc::new(AtomicU64::new(1));
+        let goto_count = Arc::new(AtomicUsize::new(0));
+        let srv_stop_t = Arc::clone(&srv_stop);
+        let seq_t = Arc::clone(&frame_seq);
+        let goto_t = Arc::clone(&goto_count);
+        let srv_handle = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !srv_stop_t.load(Ordering::Relaxed) {
+                let Ok((mut sock, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let hstr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hstr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = hdr_end {
+                        if raw.len() >= he + content_len { break; }
+                    }
+                }
+                if raw.is_empty() { continue; }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+                let mono_ns = t0.elapsed().as_nanos() as u64 + 1_000_000_000;
+                if method == "GET" && path == "/state" {
+                    let body = format!(r#"{{"head_pose":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]],"joints":{{"t":{now_s:.6},"body_yaw":0.0,"antennas":[0.0,0.0]}},"torque":true}}"#);
+                    let resp = format!("HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "GET" && path == "/camera/frame" {
+                    let seq = seq_t.fetch_add(1, Ordering::Relaxed);
+                    let unix_ns = (now_s * 1e9) as i64;
+                    let hdr = format!("1,{seq},{unix_ns},{mono_ns}");
+                    let jpeg = [0xFFu8, 0xD8, 0xFF, 0xD9];
+                    let head = format!("HTTP/1.1 200 OK
+Content-Type: image/jpeg
+x-soma-camera-frame: {hdr}
+x-soma-served-mono-ns: {}
+Content-Length: {}
+Connection: close
+
+", mono_ns + 2_000_000, jpeg.len());
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&jpeg);
+                } else if method == "POST" && path == "/motion/goto" {
+                    goto_t.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{}");
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+");
+                }
+            }
+        });
+
+        // Hold first probe open via channels; commit "rest" while probe is in flight; release valid settled positive!
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        struct BarrierProber {
+            calls: AtomicUsize,
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            saw_anchor_on_second_call: AtomicBool,
+        }
+        impl GazeProber for BarrierProber {
+            fn probe(&self, req: GazeProbeRequest) -> Result<GazeProbeResult> {
+                let c = self.calls.fetch_add(1, Ordering::SeqCst);
+                if c == 0 {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if req.anchor.is_some() {
+                    self.saw_anchor_on_second_call.store(true, Ordering::SeqCst);
+                }
+                Ok(GazeProbeResult::Evaluated {
+                    u: 0.51, // inside settle radius (would cache anchor if post-check were bypassed!)
+                    v: 0.50,
+                    loc_img_mass: 0.70,
+                    loc_box3_mass: 0.55,
+                    loc_top9_mass: 0.60,
+                    presence_img_mass: Some(0.65),
+                    should_hold: false,
+                    anchor: Arc::new(c),
+                })
+            }
+        }
+        let prober = Arc::new(BarrierProber {
+            calls: AtomicUsize::new(0),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            saw_anchor_on_second_call: AtomicBool::new(false),
+        });
+
+        let mut config: GazeReflexConfig = serde_json::from_value(serde_json::json!({
+            "workspace": "RaceRoom",
+            "soma_url": format!("http://{addr}"),
+            "hz": 20.0,
+            "max_frame_age_ms": 2000,
+            "reconnect_backoff_ms": 50
+        }))
+        .unwrap();
+        config.prober_override = Some(prober.clone());
+
+        let mut app = Runtime::start_controlled(&layout, &StartupControl::new(false).with_gaze_reflex(config)).unwrap();
+        // Wait until mock GPU probe is held open.
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("probe did not enter");
+
+        // Replace intent with "rest" using the owner's own shared_storage while GPU probe is mid-flight!
+        let ws_storage = app.shared_storage.clone().with_collections(workspace.routes.clone());
+        faculties::body::Body::with_storage(ws_storage.clone())
+            .set_intent("rest")
+            .unwrap();
+        // Release the positive gaze result.
+        release_tx.send(()).unwrap();
+        wait_for(&app, |s| s.gaze_reflex_state == "holding");
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            goto_count.load(Ordering::SeqCst),
+            0,
+            "in-flight positive gaze released after rest must emit ZERO POST /motion/goto"
+        );
+
+        // Now renew the exact same text ("Look at the lamp" -> new ID) and confirm 1 POST & zero stale anchor!
+        faculties::body::Body::with_storage(ws_storage)
+            .set_intent("Look at the lamp")
+            .unwrap();
+        wait_for(&app, |s| s.gaze_reflex_gotos >= 1);
+        assert!(
+            !prober.saw_anchor_on_second_call.load(Ordering::SeqCst),
+            "superseded in-flight probe must not leak its novelty anchor into resumed intent"
+        );
+
+        app.finish().unwrap();
+        srv_stop.store(true, Ordering::Relaxed);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_gaze_reflex_pose_pairing_uses_capture_pose_and_declines_unpaired_and_lower_bound() {
+        use crate::pile_upgrade::StartupControl;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let view = node.config().unwrap();
+        let ws = node.create_workspace(&view, "PairRoom").unwrap();
+        let _workspace = node.config().unwrap().workspace(ws).unwrap().unwrap();
+        node.close().unwrap();
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let gotos = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        // Frame schedule:
+        //   seq 1: lower-bound capture header -> declined!
+        //   seq 2: unpaired timestamp (300ms away from all /state poses) -> declined!
+        //   seq 3: paired to Pose A (yaw=0.0 at t_a) while latest /state has already turned to Pose B (yaw=+10 deg at t_a+0.25s)!
+        let frame_idx = Arc::new(AtomicUsize::new(0));
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let srv_stop_t = Arc::clone(&srv_stop);
+        let gotos_t = Arc::clone(&gotos);
+        let fidx_t = Arc::clone(&frame_idx);
+        let sc_t = Arc::clone(&state_calls);
+        let base_unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let srv_handle = std::thread::spawn(move || {
+            let yaw10 = 10.0_f64.to_radians();
+            let (s10, c10) = yaw10.sin_cos();
+            let pose_a = "[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]".to_owned();
+            let pose_b = format!("[[{c10:.8},{neg_s:.8},0,0],[{s10:.8},{c10:.8},0,0],[0,0,1,0],[0,0,0,1]]", neg_s = -s10);
+            while !srv_stop_t.load(Ordering::Relaxed) {
+                let Ok((mut sock, _)) = server.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let hstr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hstr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = hdr_end {
+                        if raw.len() >= he + content_len { break; }
+                    }
+                }
+                if raw.is_empty() { continue; }
+                let req_str = String::from_utf8_lossy(&raw).to_string();
+                let first_line = req_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                if method == "GET" && path == "/state" {
+                    let sc = sc_t.fetch_add(1, Ordering::SeqCst);
+                    // First 3 polls return Pose A at base_unix_s; subsequent polls return Pose B (+10 deg) at base_unix_s + 0.25s.
+                    let (pose, t) = if sc < 3 { (&pose_a, base_unix_s) } else { (&pose_b, base_unix_s + 0.25) };
+                    let body = format!(r#"{{"head_pose":{pose},"joints":{{"t":{t:.6},"body_yaw":0.0,"antennas":[0.0,0.0]}},"torque":true}}"#);
+                    let resp = format!("HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "GET" && path == "/camera/frame" {
+                    let idx = fidx_t.fetch_add(1, Ordering::SeqCst);
+                    let jpeg = [0xFFu8, 0xD8, 0xFF, 0xD9];
+                    let (seq, unix_ns, extra_hdr) = match idx {
+                        0 => (1u64, (base_unix_s * 1e9) as i64, "x-soma-capture-bound: lower-bound
+"),
+                        1 => (2u64, ((base_unix_s - 0.35) * 1e9) as i64, ""),
+                        _ => (3u64, ((base_unix_s + 0.01) * 1e9) as i64, ""),
+                    };
+                    let mono = 1_000_000_000u64 + seq * 10_000_000;
+                    let head = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: image/jpeg
+x-soma-camera-frame: 1,{seq},{unix_ns},{mono}
+x-soma-served-mono-ns: {}
+{extra_hdr}Content-Length: {}
+Connection: close
+
+",
+                        mono + 5_000_000,
+                        jpeg.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes());
+                    let _ = sock.write_all(&jpeg);
+                } else if method == "POST" && path == "/motion/goto" {
+                    let body_str = &req_str[hdr_end.unwrap_or(req_str.len())..];
+                    let v: serde_json::Value = serde_json::from_str(body_str).expect("valid goto JSON");
+                    gotos_t.lock().unwrap().push(v);
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: 2
+Connection: close
+
+{}");
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 404 Not Found
+Content-Length: 0
+Connection: close
+
+");
+                }
+            }
+        });
+
+        struct CenterProber;
+        impl GazeProber for CenterProber {
+            fn probe(&self, _req: GazeProbeRequest) -> Result<GazeProbeResult> {
+                // Target directly at image center (u=0.5, v=0.5 -> dyaw=0, dpitch=0).
+                // If applied to Pose A (yaw=0 deg), target yaw is 0 deg.
+                // If erroneously applied to Pose B (yaw=+10 deg), target yaw would be +10 deg!
+                Ok(GazeProbeResult::Evaluated {
+                    u: 0.50,
+                    v: 0.50,
+                    loc_img_mass: 0.70,
+                    loc_box3_mass: 0.60,
+                    loc_top9_mass: 0.65,
+                    presence_img_mass: Some(0.65),
+                    should_hold: false,
+                    anchor: Arc::new(0usize),
+                })
+            }
+        }
+
+        let mut config: GazeReflexConfig = serde_json::from_value(serde_json::json!({
+            "workspace": "PairRoom",
+            "soma_url": format!("http://{addr}"),
+            "fixed_intent": "Look at the cup",
+            "hz": 25.0,
+            "pose_pair_max_skew_ms": 100,
+            "reconnect_backoff_ms": 50
+        }))
+        .unwrap();
+        config.prober_override = Some(Arc::new(CenterProber));
+
+        let mut app = Runtime::start_controlled(&layout, &StartupControl::new(false).with_gaze_reflex(config)).unwrap();
+        wait_for(&app, |s| s.gaze_reflex_gotos >= 1 && s.gaze_reflex_declined_frames >= 2);
+        let g = gotos.lock().unwrap()[0].clone();
+        let m00 = g["target"]["head"][0][0].as_f64().unwrap();
+        let m10 = g["target"]["head"][1][0].as_f64().unwrap();
+        let yaw_deg = m10.atan2(m00).to_degrees();
+        assert!(
+            yaw_deg.abs() < 0.5,
+            "goto must use capture-time Pose A (0 deg), NOT post-turn Pose B (+10 deg); got {yaw_deg:.2} deg"
+        );
+        assert!(app.status().gaze_reflex_declined_frames >= 2);
+
+        app.finish().unwrap();
+        srv_stop.store(true, Ordering::Relaxed);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_gaze_reflex_offline_soma_is_nonfatal_and_stops_cleanly() {
+        use crate::pile_upgrade::StartupControl;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir).unwrap();
+        init::prepare(&layout.bootstrap()).unwrap();
+        crate::node_keys::switched_fixture(&layout.default_key());
+        let mut node = NodeStore::open_node(&layout.default_pile(), &layout.default_key()).unwrap();
+        let view = node.config().unwrap();
+        node.put_settings(
+            &view,
+            &NodeSettings {
+                mcp_port: 0,
+                maintenance_enabled: true,
+                relays: Some(Default::default()),
+                mesh_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let view = node.config().unwrap();
+        let _ = node.create_workspace(&view, "OfflineRoom").unwrap();
+        node.close().unwrap();
+
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        struct UnboundProber;
+        impl GazeProber for UnboundProber {
+            fn probe(&self, _req: GazeProbeRequest) -> Result<GazeProbeResult> {
+                Ok(GazeProbeResult::Unbound)
+            }
+        }
+        let mut config: GazeReflexConfig = serde_json::from_value(serde_json::json!({
+            "workspace": "OfflineRoom",
+            "soma_url": format!("http://127.0.0.1:{free_port}"),
+            "fixed_intent": "Look at the door",
+            "hz": 20.0,
+            "reconnect_backoff_ms": 40
+        }))
+        .unwrap();
+        config.prober_override = Some(Arc::new(UnboundProber));
+
+        let mut app = Runtime::start_controlled(&layout, &StartupControl::new(false).with_gaze_reflex(config)).unwrap();
+        wait_for(&app, |s| s.gaze_reflex_reconnects >= 1);
+        let st = app.status();
+        assert!(st.gaze_reflex_running);
+        assert_eq!(st.gaze_reflex_state, "reconnecting");
+        assert_eq!(st.gaze_reflex_gotos, 0);
+        app.finish().unwrap();
+        assert_eq!(app.status().gaze_reflex_state, "stopped");
     }
 
     #[test]
