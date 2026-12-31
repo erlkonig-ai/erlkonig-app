@@ -296,11 +296,9 @@ fn list(host: &Host) -> Result<String, String> {
     let mut seen_ids = HashSet::new();
     let mut out = String::new();
     let mut count = 0usize;
+    let mut truncated = false;
 
     for (incoming, id, created_at, delivered_through) in ranked {
-        if count >= limit {
-            break;
-        }
         // A direct candidate with a snapshot can only qualify through
         // the group or outbox arm. Check after ranking to bound lookups.
         if incoming && delivered_through.is_none() && delivery_snapshot(&msg_facts, id).is_some() {
@@ -330,6 +328,10 @@ fn list(host: &Host) -> Result<String, String> {
             seen_ids.remove(&id);
             continue;
         };
+        if limit > 0 && count >= limit {
+            truncated = true;
+            break;
+        }
         let delivered_through = if incoming {
             delivered_through
         } else {
@@ -364,6 +366,12 @@ fn list(host: &Host) -> Result<String, String> {
     if count == 0 {
         Ok("No messages.\n".to_owned())
     } else {
+        if truncated {
+            let _ = writeln!(
+                out,
+                "(showing newest {count} matching message(s); more exist — pass a larger limit or limit=0 for all)",
+            );
+        }
         Ok(out)
     }
 }

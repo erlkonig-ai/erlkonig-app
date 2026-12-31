@@ -981,3 +981,252 @@ fn message_guest_compiles_with_default_rust_dep_kit_and_runs() {
         .unwrap();
     assert!(acked.text.starts_with("Marked "));
 }
+
+#[test]
+fn message_guest_list_truncation_and_zero_limit_match_hosted() {
+    let fx = MessageFixture::new();
+    let alice = fx.add_person("alice", &[]);
+    let bob = fx.add_person("bob", &[]);
+
+    // Empty inbox: limit=0 reports "No messages.\n" with no truncation footer.
+    for args in [
+        json!({"reader": "bob", "limit": 0}),
+        json!({"reader": "bob", "unread": true, "limit": 0}),
+    ] {
+        let g = fx.call_guest(SYM_LIST, false, &args).unwrap();
+        let h = fx.call_hosted("message_list", &args).unwrap();
+        assert_eq!(g, h, "{args}");
+        assert_eq!(g.text, "No messages.\n");
+    }
+
+    // Three messages to Bob: m1 (will be read), m2 (unread), m3 (unread self-mail).
+    let (m1_frag, m1_id) = message::message_fragment(
+        alice,
+        &Recipient::Person(bob),
+        "first",
+        point(1_700_000_100.0),
+    );
+    fx.commit_message(m1_frag);
+    let (m2_frag, _) = message::message_fragment(
+        alice,
+        &Recipient::Person(bob),
+        "second",
+        point(1_700_000_200.0),
+    );
+    fx.commit_message(m2_frag);
+    let (m3_frag, _) = message::message_fragment(
+        bob,
+        &Recipient::Person(bob),
+        "self-note",
+        point(1_700_000_300.0),
+    );
+    fx.commit_message(m3_frag);
+    fx.call_guest(
+        SYM_ACK,
+        true,
+        &json!({"id": format!("{m1_id:x}"), "by": "bob"}),
+    )
+    .unwrap();
+
+    for args in [
+        json!({"reader": "bob", "unread": false, "limit": 1}),
+        json!({"reader": "bob", "unread": false, "limit": 2}),
+        json!({"reader": "bob", "unread": false, "limit": 3}),
+        json!({"reader": "bob", "unread": false, "limit": 0}),
+        json!({"reader": "bob", "unread": true, "limit": 1}),
+        json!({"reader": "bob", "unread": true, "limit": 2}),
+        json!({"reader": "bob", "unread": true, "limit": 0}),
+    ] {
+        let g = fx.call_guest(SYM_LIST, false, &args).unwrap();
+        let h = fx.call_hosted("message_list", &args).unwrap();
+        assert_eq!(g, h, "mismatch for {args}");
+    }
+
+    let capped = fx
+        .call_guest(SYM_LIST, false, &json!({"reader": "bob", "limit": 2}))
+        .unwrap();
+    assert_eq!(capped.text.lines().count(), 3, "{}", capped.text);
+    assert!(
+        capped.text.ends_with(
+            "(showing newest 2 matching message(s); more exist — pass a larger limit or limit=0 for all)\n"
+        ),
+        "{}",
+        capped.text
+    );
+
+    // Exact fit on unread=true (2 unread, 1 older read) must not emit truncation.
+    let unread_exact = fx
+        .call_guest(
+            SYM_LIST,
+            false,
+            &json!({"reader": "bob", "unread": true, "limit": 2}),
+        )
+        .unwrap();
+    assert_eq!(unread_exact.text.lines().count(), 2, "{}", unread_exact.text);
+    assert!(!unread_exact.text.contains("(showing "), "{}", unread_exact.text);
+
+    // limit=0 returns all 3 matching messages with no truncation footer.
+    let all_zero = fx
+        .call_guest(SYM_LIST, false, &json!({"reader": "bob", "limit": 0}))
+        .unwrap();
+    assert_eq!(all_zero.text.lines().count(), 3, "{}", all_zero.text);
+    assert!(!all_zero.text.contains("(showing "), "{}", all_zero.text);
+
+    // Partial cover (un-indexed foundation) + limit=1 surfaces BOTH the missing-foundation note
+    // and the truncation footer, matching hosted byte-for-byte.
+    let (lagging_frag, _) = message::message_fragment(
+        alice,
+        &Recipient::Person(bob),
+        "lagging",
+        point(1_700_000_400.0),
+    );
+    let unread_handle = fx.raw_commit_message(lagging_frag);
+    for args in [
+        json!({"reader": "bob", "unread": true, "limit": 1}),
+        json!({"reader": "bob", "unread": true, "limit": 2}),
+        json!({"reader": "bob", "unread": true, "limit": 0}),
+    ] {
+        let g = fx.call_guest(SYM_LIST, false, &args).unwrap();
+        let h = fx.call_hosted("message_list", &args).unwrap();
+        assert_eq!(g.text, h.text, "partial-cover text mismatch for {args}");
+        assert!(
+            g.notes.iter().any(|n| n.contains(&unread_handle)),
+            "expected missing foundation {unread_handle} in guest {:?}",
+            g.notes
+        );
+        assert!(
+            h.notes.iter().any(|n| n.contains(&unread_handle)),
+            "expected missing foundation {unread_handle} in hosted {:?}",
+            h.notes
+        );
+    }
+    let partial_capped = fx
+        .call_guest(
+            SYM_LIST,
+            false,
+            &json!({"reader": "bob", "unread": true, "limit": 1}),
+        )
+        .unwrap();
+    assert!(
+        partial_capped.text.ends_with(
+            "(showing newest 1 matching message(s); more exist — pass a larger limit or limit=0 for all)\n"
+        ),
+        "{}",
+        partial_capped.text
+    );
+}
+
+#[test]
+fn message_guest_truncation_lookahead_edge_cases_match_hosted() {
+    use faculties::schemas::message::{local, KIND_MESSAGE_ID};
+
+    let fx = MessageFixture::new();
+    let alice = fx.add_person("alice", &[]);
+    let bob = fx.add_person("bob", &[]);
+
+    // 1. Single direct self-mail appears twice in `ranked` (inbox + outbox),
+    //    yet at limit=1, unread=false it is an exact fit with NO truncation footer.
+    let (self_frag, _self_id) = message::message_fragment(
+        bob,
+        &Recipient::Person(bob),
+        "only self-mail",
+        point(1_700_000_300.0),
+    );
+    fx.commit_message(self_frag);
+
+    let solo_args = json!({"reader": "bob", "unread": false, "limit": 1});
+    let solo_g = fx.call_guest(SYM_LIST, false, &solo_args).unwrap();
+    let solo_h = fx.call_hosted("message_list", &solo_args).unwrap();
+    assert_eq!(solo_g, solo_h);
+    assert_eq!(solo_g.text.lines().count(), 1, "{}", solo_g.text);
+    assert!(solo_g.text.contains("(unread) only self-mail"), "{}", solo_g.text);
+    assert!(!solo_g.text.contains("(showing "), "{}", solo_g.text);
+
+    // 2. An older malformed envelope lacking a typed `body` fact must NOT trigger
+    //    the truncation footer at limit=1.
+    let bodyless_id = genid().id;
+    let bodyless = entity! { ExclusiveId::force_ref(&bodyless_id) @
+        metadata::tag: &KIND_MESSAGE_ID,
+        local::from: alice,
+        local::to: bob,
+        metadata::created_at: point(1_700_000_250.0),
+    };
+    fx.commit_message(bodyless);
+
+    let bodyless_g = fx.call_guest(SYM_LIST, false, &solo_args).unwrap();
+    let bodyless_h = fx.call_hosted("message_list", &solo_args).unwrap();
+    assert_eq!(bodyless_g, bodyless_h);
+    assert_eq!(bodyless_g.text.lines().count(), 1, "{}", bodyless_g.text);
+    assert!(!bodyless_g.text.contains("(showing "), "{}", bodyless_g.text);
+
+    // 3. Adding an older qualifying envelope whose body bytes are unavailable
+    //    DOES trigger the truncation footer at limit=1 (even though the next
+    //    raw candidate in `ranked` is the duplicate self-mail witness, and
+    //    without fetching/failing on the missing blob).
+    let missing_handle: Inline<Handle<UTF8String>> =
+        "never arrived".to_owned().to_blob().get_handle();
+    let missing_frag = message::envelope_fragment(
+        alice,
+        bob,
+        missing_handle,
+        point(1_700_000_200.0),
+        None,
+        None,
+    );
+    let older_id = missing_frag.root().unwrap();
+    fx.commit_message(missing_frag);
+
+    for args in [
+        json!({"reader": "bob", "unread": false, "limit": 1}),
+        json!({"reader": "bob", "unread": true, "limit": 1}),
+    ] {
+        let g = fx.call_guest(SYM_LIST, false, &args).unwrap();
+        let h = fx.call_hosted("message_list", &args).unwrap();
+        assert_eq!(g, h, "{args}");
+        assert_eq!(g.text.lines().count(), 2, "{}", g.text);
+        assert!(
+            g.text.ends_with(
+                "(showing newest 1 matching message(s); more exist — pass a larger limit or limit=0 for all)\n"
+            ),
+            "{}",
+            g.text
+        );
+    }
+
+    // 4. Acknowledging only the older incoming message removes the footer for
+    //    unread=true, limit=1 while keeping it for unread=false, limit=1.
+    fx.call_guest(
+        SYM_ACK,
+        true,
+        &json!({"id": format!("{older_id:x}"), "by": "bob"}),
+    )
+    .unwrap();
+
+    let unread_after_g = fx
+        .call_guest(
+            SYM_LIST,
+            false,
+            &json!({"reader": "bob", "unread": true, "limit": 1}),
+        )
+        .unwrap();
+    let unread_after_h = fx
+        .call_hosted(
+            "message_list",
+            &json!({"reader": "bob", "unread": true, "limit": 1}),
+        )
+        .unwrap();
+    assert_eq!(unread_after_g, unread_after_h);
+    assert_eq!(unread_after_g.text.lines().count(), 1, "{}", unread_after_g.text);
+    assert!(!unread_after_g.text.contains("(showing "), "{}", unread_after_g.text);
+
+    let all_after_g = fx.call_guest(SYM_LIST, false, &solo_args).unwrap();
+    let all_after_h = fx.call_hosted("message_list", &solo_args).unwrap();
+    assert_eq!(all_after_g, all_after_h);
+    assert!(
+        all_after_g.text.ends_with(
+            "(showing newest 1 matching message(s); more exist — pass a larger limit or limit=0 for all)\n"
+        ),
+        "{}",
+        all_after_g.text
+    );
+}
