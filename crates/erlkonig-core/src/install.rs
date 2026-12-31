@@ -1012,11 +1012,13 @@ mod tests {
             fs::read(root.join("openai/skills/faculties/SKILL.md")).unwrap(),
             fs::read(root.join("claude/skills/faculties/SKILL.md")).unwrap()
         );
-        assert!(
-            fs::read_to_string(root.join("openai/skills/faculties/SKILL.md"))
-                .unwrap()
-                .contains("Erlkonig app")
-        );
+        let skill_text =
+            fs::read_to_string(root.join("openai/skills/faculties/SKILL.md")).unwrap();
+        assert!(skill_text.contains("Erlkonig app"));
+        assert!(skill_text.contains("## Continuity across chats"));
+        assert!(skill_text.contains("memory_context"));
+        assert!(skill_text.contains("relations_add"));
+        assert!(skill_text.contains("personal, unshared workspace"));
         let a = fs::read(root.join("openai/.mcp.json")).unwrap();
         assert_eq!(a, fs::read(root.join("claude/.mcp.json")).unwrap());
         let mcp: Value = serde_json::from_slice(&a).unwrap();

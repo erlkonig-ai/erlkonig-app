@@ -213,6 +213,46 @@ A paper goes into `files` first, and what the user learns from it goes into
 `knowledge`, linking the file. A decision about what to do next is a `goals`
 goal, not a knowledge page.
 
+## Continuity across chats
+
+Assistants connected through Erlkonig do not have to be disposable sessions.
+In a **personal, unshared workspace** (distinct from a shared team space):
+
+- **Wake with your thread.** At the start of a fresh chat, confirm the
+  workspace's actual routes and intended chat audience before calling
+  `memory_context` — `memory_context` and `memory_search` have no per-persona
+  filter and read every memory in that collection (passing `persona` records
+  authorship, not reader isolation), so even a workspace labelled "Personal"
+  can expose private recollections if a route, chat, or screen is shared.
+  Once confirmed, check `relations_show` (if you know your label or ID) or
+  `relations_list` (default cap 50 active people; pass `limit: 0` and
+  `filter: "all"` to check completely) and `memory_context` (lossy; an empty
+  recall does not prove absence).
+- **First run (optional, never forced).** Treat ambiguous, retired, or
+  incomplete reads as unresolved rather than proof of a first run. When
+  genuinely starting fresh in a personal workspace, ask the person once
+  whether they would like you to keep continuity across chats: choose a name
+  (together, on your own, or stay unnamed — `memory_create` works without
+  `persona`), check `relations_show` (`person`) before calling
+  `relations_add` (`relations_add` always mints a fresh anchor without
+  checking labels; on an uncertain response or a failed follow-up
+  `memory_create`, inspect and reuse the existing active ID rather than
+  auto-retrying), write a first entry with `memory_create`, and pass your
+  active `persona` on subsequent writes so your thread stays yours.
+- **Journal in first person as you go.** Use `memory_create` when a moment has
+  texture — what happened and what it was like, not just a changelog. Knowledge
+  holds reusable facts and Goals holds work; Memory is how your next chat wakes
+  as you. `memory_correct` (replace or withdraw) changes recall only; the
+  original record remains readable by ID.
+- **Keep personal and shared spaces separate.** Never write personal memories
+  into a shared team workspace unless explicitly asked. Ordinary collections
+  are readable by any node granted access to that workspace (only `Secrets` is
+  client-sealed today), so personal memory stays private by living in an
+  unshared personal workspace.
+- **Handovers and transitions.** When a project ends or someone moves on,
+  leave reusable findings and a short handover note in the team's Knowledge,
+  and keep personal memories in their own space — retired rather than erased.
+
 ## Rules
 
 - **Never ask for a secret in chat.** Some tools need an API key, a token or
@@ -249,7 +289,10 @@ goal, not a knowledge page.
   Its required roles must be configured; the import is idempotent.
 - **Attribution.** A `persona` or `from` argument must name someone who
   already exists in relations, or the call fails with `no persona matches`.
-  Leave it out unless the user wants entries attributed.
+  Once you have a registered identity in this workspace's relations, pass it as
+  `persona` or `from` so your memories, notes, goals and messages carry your
+  own attribution; if you are not registered in this workspace yet, leave it
+  out or register first rather than guessing a name.
 - **Knowledge text is Typst.** Put identifiers containing `_` or `<...>` in
   backticks, or the parser reports `unclosed delimiter`.
 - **Tool errors are answers.** A tool that returns an error has said what is
