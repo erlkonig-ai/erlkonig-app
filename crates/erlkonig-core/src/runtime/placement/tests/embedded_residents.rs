@@ -31,6 +31,9 @@ struct Measurements {
     visual_maintainer_starts: AtomicUsize,
     accepts_image: bool,
     camera_wake: bool,
+    semantic_camera_threshold: Option<f32>,
+    semantic_veto: std::sync::atomic::AtomicBool,
+    semantic_calls: AtomicUsize,
     refused_camera: Mutex<Option<u64>>,
     sensed: Mutex<Vec<(String, String, Vec<u8>, Option<drive::world::CaptureTiming>)>>,
     exhaust_on_first_result: std::sync::atomic::AtomicBool,
@@ -85,6 +88,7 @@ impl ResidentModel for Model {
     fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
         self.0.camera_wake.then_some(drive::perception::CameraWakeConfig {
             cooldown_s: 0.0,
+            semantic_threshold: self.0.semantic_camera_threshold,
             ..Default::default()
         })
     }
@@ -192,6 +196,19 @@ impl Mind for Script {
     }
     fn supports_image_input(&self) -> bool {
         self.model.0.accepts_image
+    }
+    fn supports_semantic_scene_change(&self) -> bool {
+        self.model.0.semantic_camera_threshold.is_some()
+    }
+    fn semantic_scene_change_score(&mut self, baseline: &[u8], candidate: &[u8]) -> Result<f32> {
+        self.model.0.semantic_calls.fetch_add(1, Ordering::SeqCst);
+        if baseline == candidate {
+            return Ok(0.0);
+        }
+        if self.model.0.semantic_veto.load(Ordering::Acquire) {
+            return Ok(0.35);
+        }
+        Ok(0.95)
     }
     fn archive_model(&self) -> Option<Fragment> {
         Some(model_identity())
@@ -1837,6 +1854,146 @@ fn embedded_resident_camera_change_unparks_without_messages() -> Result<()> {
     Ok(())
 }
 
+
+#[test]
+fn embedded_resident_semantic_camera_wake_vetoes_glow_and_unparks_on_real_change() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    const FIRST: &[u8] = include_bytes!("../../../tests/fixtures/camera-first.jpg");
+    const LATEST: &[u8] = include_bytes!("../../../tests/fixtures/camera-latest.jpg");
+    let phase = Arc::new(AtomicUsize::new(0)); // 0=FIRST, 1=LATEST
+    let server_phase = Arc::clone(&phase);
+    let epoch: u64 = 43;
+    let seq: u64 = 17;
+    let unix_ns: i64 = 1_766_660_000_000_000_000;
+    let mono_ns: u64 = 9_000_000_000;
+
+    let mut hdr_base = Vec::with_capacity(56);
+    hdr_base.extend_from_slice(b"SOMACAM1");
+    hdr_base.extend_from_slice(&epoch.to_le_bytes());
+    hdr_base.extend_from_slice(&seq.to_le_bytes());
+    hdr_base.extend_from_slice(&unix_ns.to_le_bytes());
+    hdr_base.extend_from_slice(&mono_ns.to_le_bytes());
+    hdr_base.extend_from_slice(&8u32.to_le_bytes());
+    hdr_base.extend_from_slice(&8u32.to_le_bytes());
+    hdr_base.extend_from_slice(&(FIRST.len() as u32).to_le_bytes());
+    hdr_base.extend_from_slice(&0u32.to_le_bytes());
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let frame_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sent_flag = Arc::clone(&frame_sent);
+    let stop_flag = Arc::clone(&shutdown);
+
+    let server = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut streams: Vec<std::net::TcpStream> = Vec::new();
+        let mut next_seq = seq;
+        while !stop_flag.load(Ordering::Acquire) {
+            next_seq += 1;
+            let bytes = if server_phase.load(Ordering::Acquire) == 0 { FIRST } else { LATEST };
+            let mut record = hdr_base.clone();
+            record[16..24].copy_from_slice(&next_seq.to_le_bytes());
+            record[24..32].copy_from_slice(&(unix_ns + (next_seq - seq) as i64 * 100_000_000).to_le_bytes());
+            record[32..40].copy_from_slice(&(mono_ns + (next_seq - seq) * 100_000_000).to_le_bytes());
+            record[48..52].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            record.extend_from_slice(bytes);
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.starts_with("GET /camera/stream ") {
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut s = stream;
+                    let hdr = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nContent-Type: application/vnd.soma.jpeg-frames\r\nx-soma-camera-header: magic-8,epoch-u64le,seq-u64le,capture-unix-ns-i64le,capture-mono-ns-u64le,width-u32le,height-u32le,jpeg-len-u32le,flags-u32le\r\nx-soma-camera-clock: capture_unix_ns=CLOCK_REALTIME,capture_mono_ns=CLOCK_MONOTONIC,host=producer,instant=capture\r\nx-soma-camera-epoch: {epoch}\r\nx-soma-camera-source: mock\r\n\r\n"); if s.write_all(hdr.as_bytes()).is_ok() {
+                        streams.push(s);
+                    }
+                }
+            }
+            streams.retain_mut(|s| {
+                let ok = write!(s, "{:x}\r\n", record.len()).is_ok()
+                    && s.write_all(&record).is_ok()
+                    && s.write_all(b"\r\n").is_ok()
+                    && s.flush().is_ok();
+                if ok {
+                    sent_flag.store(true, Ordering::Release);
+                }
+                ok
+            });
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let temp = tempfile::tempdir()?;
+    let mut meas = Measurements::default();
+    meas.accepts_image = true;
+    meas.camera_wake = true;
+    meas.semantic_camera_threshold = Some(0.84);
+    meas.semantic_veto = std::sync::atomic::AtomicBool::new(true);
+    *meas.refused_camera.lock().unwrap() = Some(u64::MAX);
+    let model = Model(
+        Arc::new(meas),
+        1,
+        None,
+        None,
+        Some(format!("http://{addr}")),
+    );
+    let (fixture, _publisher) = declared(&temp, &model, &[NAMES[0]])?;
+    model.0.permits[0].store(0, Ordering::Release);
+    let mut runtime = fixture.start()?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !frame_sent.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(frame_sent.load(Ordering::Acquire));
+    thread::sleep(Duration::from_millis(100));
+    model.0.permits[0].store(2, Ordering::Release);
+
+    // Turn 1 admits FIRST and parks; static FIRST stays off semantic verifier.
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(model.0.semantic_calls.load(Ordering::Acquire), 0);
+
+    // Phase 1: LATEST passes luma (>= 0.12) and invokes semantic verifier, which vetoes (0.35 < 0.84) -> stays parked!
+    phase.store(1, Ordering::Release);
+    wait(&runtime, || model.0.semantic_calls.load(Ordering::Acquire) >= 3);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        model.0.queries[0].load(Ordering::Acquire),
+        1,
+        "semantically vetoed frames must keep resident parked"
+    );
+
+    // Lift semantic veto (0.95 >= 0.84) -> confirmed change unparks resident with semantic score 0.95!
+    model.0.semantic_veto.store(false, Ordering::Release);
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 2);
+    assert!(model.0.sensed.lock().unwrap().iter().any(|(_, _, bytes, cap)| {
+        bytes == LATEST
+            && matches!(
+                cap,
+                Some(drive::world::CaptureTiming::CameraSceneChange(h, score))
+                if h.epoch == epoch && (f32::from_bits(*score) - 0.95).abs() < 1e-5
+            )
+    }));
+
+    shutdown.store(true, Ordering::Release);
+    runtime.finish()?;
+    let _ = server.join();
+
+    // Verify ZERO raw camera bytes persisted into the node pile.
+    let pile_bytes = std::fs::read(fixture.layout.selected_node()?.0.pile)?;
+    for bytes in [FIRST, LATEST] {
+        assert!(!pile_bytes.windows(bytes.len()).any(|w| w == bytes));
+    }
+    Ok(())
+}
 
 #[test]
 fn embedded_resident_rolls_over_cleanly_on_context_full_preserving_model_tool_result() -> Result<()> {

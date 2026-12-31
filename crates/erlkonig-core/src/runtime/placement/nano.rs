@@ -1438,7 +1438,12 @@ mod tests {
         .unwrap();
         assert_eq!(ok.soma_url.as_deref(), Some("http://127.0.0.1:8765"));
         let mut camera = serde_json::from_str::<serde_json::Value>(&sample_provision(r#", "soma_url": "http://127.0.0.1:8765""#)).unwrap();
-        for value in [serde_json::json!({}), serde_json::json!({"change_threshold":0.3,"cooldown_s":0.0,"confirm_frames":3})] {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"change_threshold":0.3,"cooldown_s":0.0,"confirm_frames":3}),
+            serde_json::json!({"change_threshold":0.04,"cooldown_s":30.0,"confirm_frames":2,"semantic_threshold":0.84}),
+            serde_json::json!({"change_threshold":0.0,"cooldown_s":0.0,"confirm_frames":2,"semantic_threshold":0.84}),
+        ] {
             camera["camera_wake"] = value.clone();
             let (parsed, _, _) = parse_provision(&serde_json::to_vec(&camera).unwrap()).unwrap();
             let config = parsed.camera_wake.unwrap().into_config().unwrap();
@@ -1446,8 +1451,17 @@ mod tests {
             assert_eq!(config.change_threshold, value["change_threshold"].as_f64().map(|v| v as f32).unwrap_or(defaults.change_threshold));
             assert_eq!(config.cooldown_s, value["cooldown_s"].as_f64().unwrap_or(defaults.cooldown_s));
             assert_eq!(config.confirm_frames, value["confirm_frames"].as_u64().map(|v| v as usize).unwrap_or(defaults.confirm_frames));
+            assert_eq!(config.semantic_threshold, value["semantic_threshold"].as_f64().map(|v| v as f32));
         }
-        for value in [serde_json::json!({"typo":1}), serde_json::json!({"change_threshold":0}), serde_json::json!({"change_threshold":1.1}), serde_json::json!({"cooldown_s":-1}), serde_json::json!({"confirm_frames":0})] {
+        for value in [
+            serde_json::json!({"typo":1}),
+            serde_json::json!({"change_threshold":0}),
+            serde_json::json!({"change_threshold":1.1}),
+            serde_json::json!({"cooldown_s":-1}),
+            serde_json::json!({"confirm_frames":0}),
+            serde_json::json!({"semantic_threshold":0.0}),
+            serde_json::json!({"semantic_threshold":2.1}),
+        ] {
             camera["camera_wake"] = value;
             assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
         }

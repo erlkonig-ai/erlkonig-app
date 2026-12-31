@@ -23,6 +23,7 @@ pub(super) struct CameraWakeProvision {
     change_threshold: f32,
     cooldown_s: f64,
     confirm_frames: usize,
+    pub(super) semantic_threshold: Option<f32>,
 }
 
 impl Default for CameraWakeProvision {
@@ -32,6 +33,7 @@ impl Default for CameraWakeProvision {
             change_threshold: config.change_threshold,
             cooldown_s: config.cooldown_s,
             confirm_frames: config.confirm_frames,
+            semantic_threshold: config.semantic_threshold,
         }
     }
 }
@@ -42,6 +44,7 @@ impl CameraWakeProvision {
             change_threshold: self.change_threshold,
             cooldown_s: self.cooldown_s,
             confirm_frames: self.confirm_frames,
+            semantic_threshold: self.semantic_threshold,
         };
         config.validate()?;
         Ok(config)

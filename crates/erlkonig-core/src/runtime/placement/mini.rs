@@ -269,6 +269,10 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
     );
     if let Some(cw) = p.camera_wake {
         ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
+        ensure!(
+            cw.semantic_threshold.is_none(),
+            "camera_wake.semantic_threshold is not supported on Mini residents"
+        );
         cw.into_config()?;
     }
     if let Some(ref url) = p.soma_url {
@@ -921,7 +925,7 @@ mod tests {
             assert_eq!(config.cooldown_s, value["cooldown_s"].as_f64().unwrap_or(defaults.cooldown_s));
             assert_eq!(config.confirm_frames, value["confirm_frames"].as_u64().map(|v| v as usize).unwrap_or(defaults.confirm_frames));
         }
-        for value in [serde_json::json!({"typo":1}), serde_json::json!({"change_threshold":0}), serde_json::json!({"change_threshold":1.1}), serde_json::json!({"cooldown_s":-1}), serde_json::json!({"confirm_frames":0})] {
+        for value in [serde_json::json!({"typo":1}), serde_json::json!({"change_threshold":0}), serde_json::json!({"change_threshold":1.1}), serde_json::json!({"cooldown_s":-1}), serde_json::json!({"confirm_frames":0}), serde_json::json!({"semantic_threshold":0.84})] {
             camera["camera_wake"] = value;
             assert!(parse_provision(&serde_json::to_vec(&camera).unwrap()).is_err());
         }
