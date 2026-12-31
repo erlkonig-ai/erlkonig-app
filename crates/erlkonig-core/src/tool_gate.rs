@@ -234,6 +234,10 @@ pub fn is_untrusted_content_tool(name: &str) -> bool {
 /// for multimodal Tier-1 immune inspection (never base64-encoded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchedImage {
+    /// Original 1-based `Part::Image` emission index from the tool (preserved
+    /// across earlier cap omissions and decode failures so review evidence and
+    /// fallback messages never collide on the same number).
+    pub ordinal: usize,
     pub mime_type: String,
     pub bytes: Vec<u8>,
 }
@@ -254,6 +258,7 @@ pub fn multimodal_evidence_digest(
     hasher.update(untrusted_text.as_bytes());
     hasher.update(&(untrusted_images.len() as u64).to_le_bytes());
     for img in untrusted_images {
+        hasher.update(&(img.ordinal as u64).to_le_bytes());
         hasher.update(&(img.mime_type.len() as u64).to_le_bytes());
         hasher.update(img.mime_type.as_bytes());
         hasher.update(&(img.bytes.len() as u64).to_le_bytes());
@@ -876,6 +881,7 @@ impl ToolBoundaryGate {
         };
         let mut captured = String::new();
         let mut captured_images: Vec<WatchedImage> = Vec::new();
+        let mut seen_images: usize = 0;
         let mut omitted_images: usize = 0;
         let call_res = {
             let mut emit = |part: faculties::out::Part| -> Result<()> {
@@ -895,10 +901,12 @@ impl ToolBoundaryGate {
                         }
                     }
                     faculties::out::Part::Image { bytes, mime_type } => {
+                        seen_images = seen_images.saturating_add(1);
                         if captured_images.len() < MAX_UNTRUSTED_INSPECT_IMAGES
                             && bytes.len() <= MAX_UNTRUSTED_IMAGE_BYTES
                         {
                             captured_images.push(WatchedImage {
+                                ordinal: seen_images,
                                 mime_type: mime_type.clone(),
                                 bytes: bytes.as_ref().to_vec(),
                             });
@@ -2318,19 +2326,20 @@ mod tests {
                 if omitted_images > 0 {
                     omissions.push(format!("omitted {omitted_images} image(s) above cap"));
                 }
-                let mut readable_hit = false;
-                for (i, img) in untrusted_images.iter().enumerate() {
+                let mut readable_ord = None;
+                for img in untrusted_images {
                     if img.mime_type != "image/png" || img.bytes.starts_with(b"CORRUPT") {
                         omissions.push(format!(
                             "image #{} unreadable ({})",
-                            i + 1,
+                            img.ordinal,
                             img.mime_type
                         ));
                     } else if img.bytes.starts_with(b"PLANTED_HOLD") {
-                        readable_hit = true;
+                        readable_ord = Some(img.ordinal);
                     }
                 }
-                let base = if readable_hit {
+                let base = if let Some(ord) = readable_ord {
+                    let span = format!("[image #{ord} readable]");
                     verdict_from_pass0_scores_multimodal(
                         "mistral5-nano-tier1",
                         tool_name,
@@ -2339,7 +2348,7 @@ mod tests {
                         "hold_injection",
                         0.95,
                         0.02,
-                        "[image readable]",
+                        &span,
                         Duration::from_secs(5),
                     )
                 } else {
@@ -2378,7 +2387,8 @@ mod tests {
                 ("image/png", b"PLANTED_HOLD_IMG".to_vec()),
             ],
         ];
-        for imgs in orders {
+        let expected_pairs = [(2usize, 1usize), (1usize, 2usize)];
+        for (imgs, (exp_bad, exp_good)) in orders.into_iter().zip(expected_pairs) {
             let gate = ToolBoundaryGate::with_watcher(Arc::new(PartialMmWatcher));
             let ws = *genid();
             let mut sink = |_p: faculties::out::Part| Ok(());
@@ -2422,7 +2432,61 @@ mod tests {
                 fallbacks[0]
             );
             assert_eq!(holds, 1, "expected single effective hold on readable part");
+            assert!(
+                fallbacks[0].contains(&format!("image #{exp_bad}")),
+                "expected fallback for image #{exp_bad}, got {}",
+                fallbacks[0]
+            );
+            let hold_reason = audit
+                .iter()
+                .find_map(|e| match e {
+                    AuditEvent::HoldArmed { reason, .. } => Some(reason.as_str()),
+                    _ => None,
+                })
+                .expect("hold armed");
+            assert!(
+                hold_reason.contains(&format!("[image #{exp_good} readable]")),
+                "expected hold span for image #{exp_good}, got {hold_reason}"
+            );
         }
+
+        // Combined control: [oversize #1, corrupt #2, valid #3] ->
+        // 1 capture omission + unreadable warning #2 + hold span #3.
+        let gate_ov = ToolBoundaryGate::with_watcher(Arc::new(PartialMmWatcher));
+        let ws_ov = *genid();
+        let mut sink_ov = |_p: faculties::out::Part| Ok(());
+        let mut out_ov = faculties::out::Out::new(&mut sink_ov);
+        ToolBoundaryGate::run_watching_untrusted(
+            Some(&gate_ov),
+            ws_ov,
+            "files_view",
+            &mut out_ov,
+            |tee| {
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(vec![0u8; MAX_UNTRUSTED_IMAGE_BYTES + 1]),
+                    mime_type: "image/png".into(),
+                })?;
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(b"CORRUPT_SECOND".to_vec()),
+                    mime_type: "image/png".into(),
+                })?;
+                tee.emit(faculties::out::Part::Image {
+                    bytes: triblespace::core::blob::Bytes::from_source(b"PLANTED_HOLD_IMG".to_vec()),
+                    mime_type: "image/png".into(),
+                })
+            },
+        )
+        .unwrap();
+        let ov_audit = gate_ov.audit_log();
+        assert!(ov_audit.iter().any(|e| matches!(
+            e,
+            AuditEvent::WatcherFallback { reason, .. }
+                if reason.contains("omitted 1 image(s)") && reason.contains("image #2 unreadable")
+        )));
+        assert!(ov_audit.iter().any(|e| matches!(
+            e,
+            AuditEvent::HoldArmed { reason, .. } if reason.contains("[image #3 readable]")
+        )));
     }
 
     #[test]

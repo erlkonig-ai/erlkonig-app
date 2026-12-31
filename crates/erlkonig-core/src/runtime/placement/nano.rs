@@ -288,14 +288,14 @@ const NANO_TIER1_WATCHER_NAME: &str = "mistral5-nano-tier1";
 fn prepare_multimodal_watch_images(
     untrusted_images: &[crate::tool_gate::WatchedImage],
     omitted_images: usize,
-) -> (Vec<drive::nano::vision::EncodedImage>, Vec<String>) {
+) -> (Vec<drive::nano::vision::WatchedEncodedImage>, Vec<String>) {
     let mut omissions = Vec::new();
     if omitted_images > 0 {
         omissions.push(format!("omitted {omitted_images} image(s) above capture cap"));
     }
     let mut encoded = Vec::with_capacity(untrusted_images.len());
     for (idx, img) in untrusted_images.iter().enumerate() {
-        let num = idx + 1;
+        let num = if img.ordinal > 0 { img.ordinal } else { idx + 1 };
         if !drive::nano::vision::is_supported_image_mime(&img.mime_type) {
             let mime: String = img
                 .mime_type
@@ -311,7 +311,10 @@ fn prepare_multimodal_watch_images(
             &img.mime_type,
             drive::nano::vision::IMMUNE_WATCH_MAX_IMAGE_EDGE,
         ) {
-            Ok(enc) => encoded.push(enc),
+            Ok(enc) => encoded.push(drive::nano::vision::WatchedEncodedImage {
+                ordinal: num,
+                image: enc,
+            }),
             Err(_) => {
                 omissions.push(format!("image #{num} failed bounded image decode"));
             }
@@ -1587,27 +1590,73 @@ mod tests {
     fn embedded_nano_watcher_prepares_images_and_preserves_partial_coverage_honestly() {
         let png_bytes: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 28, 0, 0, 0, 28, 8, 2, 0, 0, 0, 253, 111, 72, 195, 0, 0, 0, 36, 73, 68, 65, 84, 120, 156, 99, 56, 113, 233, 14, 213, 17, 195, 168, 161, 163, 134, 142, 26, 58, 106, 232, 168, 161, 163, 134, 142, 26, 58, 106, 232, 200, 48, 20, 0, 109, 226, 137, 202, 160, 66, 121, 78, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 
+        // Forward order with earlier cap omission (original ordinals 2, 3, 4):
         let watched = vec![
             crate::tool_gate::WatchedImage {
+                ordinal: 2,
                 mime_type: "image/png".into(),
-                bytes: png_bytes,
+                bytes: png_bytes.clone(),
             },
             crate::tool_gate::WatchedImage {
+                ordinal: 3,
                 mime_type: "image/webp".into(),
                 bytes: b"SECRET_UNSUPPORTED_BYTES".to_vec(),
             },
             crate::tool_gate::WatchedImage {
+                ordinal: 4,
                 mime_type: "image/png".into(),
                 bytes: b"SECRET_CORRUPT_PNG".to_vec(),
             },
         ];
         let (encoded, omissions) = prepare_multimodal_watch_images(&watched, 1);
         assert_eq!(encoded.len(), 1);
+        assert_eq!(encoded[0].ordinal, 2);
+
+        // Reverse Case 5 ([corrupt #1, valid #2]): fallback names #1, encoded carries #2!
+        let rev_watched = vec![
+            crate::tool_gate::WatchedImage {
+                ordinal: 1,
+                mime_type: "image/png".into(),
+                bytes: b"SECRET_CORRUPT_FIRST".to_vec(),
+            },
+            crate::tool_gate::WatchedImage {
+                ordinal: 2,
+                mime_type: "image/png".into(),
+                bytes: png_bytes,
+            },
+        ];
+        let (rev_enc, rev_om) = prepare_multimodal_watch_images(&rev_watched, 0);
+        assert_eq!(rev_enc.len(), 1);
+        assert_eq!(rev_enc[0].ordinal, 2);
+        assert_eq!(rev_om.len(), 1);
+        assert!(rev_om[0].contains("image #1 failed bounded image decode"));
+        assert!(!rev_om[0].contains("SECRET_"));
+
+        // Combined [oversize #1 omitted, corrupt #2, valid #3]:
+        let comb_watched = vec![
+            crate::tool_gate::WatchedImage {
+                ordinal: 2,
+                mime_type: "image/png".into(),
+                bytes: b"SECRET_CORRUPT_TWO".to_vec(),
+            },
+            crate::tool_gate::WatchedImage {
+                ordinal: 3,
+                mime_type: "image/png".into(),
+                bytes: watched[0].bytes.clone(),
+            },
+        ];
+        let (comb_enc, comb_om) = prepare_multimodal_watch_images(&comb_watched, 1);
+        assert_eq!(comb_enc.len(), 1);
+        assert_eq!(comb_enc[0].ordinal, 3);
+        let comb_joined = comb_om.join("; ");
+        assert!(comb_joined.contains("omitted 1 image(s)"));
+        assert!(comb_joined.contains("image #2 failed bounded image decode"));
+        assert!(!comb_joined.contains("SECRET_"));
         assert_eq!(omissions.len(), 3);
         let joined = omissions.join("; ");
         assert!(joined.contains("omitted 1 image(s)"));
-        assert!(joined.contains("image #2 unsupported"));
-        assert!(joined.contains("image #3 failed bounded image decode"));
+        assert!(joined.contains("image #3 unsupported"));
+        assert!(joined.contains("image #4 failed bounded image decode"));
         assert!(!joined.contains("SECRET_"));
 
         let hold = crate::tool_gate::HoldTrigger::with_evidence_digest(
@@ -1618,7 +1667,7 @@ mod tests {
         );
         match combine_multimodal_verdict(crate::tool_gate::WatchVerdict::Hold(hold), &omissions) {
             crate::tool_gate::WatchVerdict::Fallback { reason, trigger } => {
-                assert!(reason.contains("image #2 unsupported"));
+                assert!(reason.contains("image #3 unsupported"));
                 let t = trigger.expect("readable hold must be preserved");
                 assert_eq!(t.watcher, NANO_TIER1_WATCHER_NAME);
             }
