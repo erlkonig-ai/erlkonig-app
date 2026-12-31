@@ -1157,8 +1157,12 @@ fn attachments_list(host: &Host) -> Result<String, String> {
             .cmp(&right.created_at_key)
             .then_with(|| left.attachment_id.cmp(&right.attachment_id))
     });
-    if limit > 0 && rows.len() > limit {
-        rows = rows.split_off(rows.len() - limit);
+    let total = rows.len();
+    if limit > 0 && total > limit {
+        rows = rows.split_off(total - limit);
+        host.note(&format!(
+            "showing newest {limit} of {total} Teams attachment(s); pass a larger limit or limit=0 for all"
+        ));
     }
     if descending {
         rows.reverse();
@@ -1599,8 +1603,12 @@ fn read_messages(host: &Host) -> Result<String, String> {
         }
     }
     rows.sort_by_key(|(sent, message)| (*sent, message.message_id));
-    if limit > 0 && rows.len() > limit {
-        rows = rows.split_off(rows.len() - limit);
+    let total = rows.len();
+    if limit > 0 && total > limit {
+        rows = rows.split_off(total - limit);
+        host.note(&format!(
+            "showing newest {limit} of {total} Teams message(s); pass a larger limit or limit=0 for all"
+        ));
     }
     if descending {
         rows.reverse();
@@ -1747,6 +1755,9 @@ fn search(host: &Host) -> Result<String, String> {
             (
                 std::cmp::Reverse(v.created.map_or(0, interval_key)),
                 v.message,
+                v.content,
+                v.author.clone(),
+                v.created,
             )
         },
     )?;

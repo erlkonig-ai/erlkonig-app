@@ -385,8 +385,13 @@ impl Host {
                 .total_cmp(&x.unwrap_or_default())
                 .then_with(|| order(a).cmp(&order(b)))
         });
-        if limit > 0 {
+        let total = hits.len();
+        if limit > 0 && total > limit {
             hits.truncate(limit);
+            let order = if literal { "newest" } else { "top" };
+            self.note(&format!(
+                "showing {order} {limit} of {total} matching {label} message version(s); pass a larger limit or limit=0 for all"
+            ));
         }
         Ok(hits)
     }

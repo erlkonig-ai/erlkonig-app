@@ -1598,8 +1598,12 @@ fn read_messages(host: &Host) -> Result<String, String> {
     let texts = host.texts();
 
     let mut messages = select_messages(&facts, channel_filter, since_key);
-    if limit > 0 && messages.len() > limit {
-        messages = messages.split_off(messages.len() - limit);
+    let total = messages.len();
+    if limit > 0 && total > limit {
+        messages = messages.split_off(total - limit);
+        host.note(&format!(
+            "showing newest {limit} of {total} Discord message version(s); pass a larger limit or limit=0 for all"
+        ));
     }
     if descending {
         messages.reverse();

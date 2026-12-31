@@ -32,14 +32,14 @@ source_path = "src/schemas/teams.rs"
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_read"
-description = "Read resident, causally current Teams archive messages. Does not call Graph; use teams_pull explicitly for fresh data."
+description = "Read resident, causally current Teams archive messages. Does not call Graph; use teams_pull explicitly for fresh data. Reports truncation when capped."
 input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"},\"chat_id\":{\"type\":\"string\"},\"since\":{\"type\":\"string\",\"description\":\"RFC3339 or Graph timestamp.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N resident results; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_read"
 required_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_attachments_list"
-description = "List attachments of resident, currently live Teams messages. Does not sync or fetch remote attachment bytes."
+description = "List attachments of resident, currently live Teams messages. Does not sync or fetch remote attachment bytes. Reports truncation when capped."
 input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit only when one source is configured/available; never an OAuth authority such as common.\"},\"chat_id\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N resident results; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"required\":[],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_attachments_list"
 required_roles = ["teams"]
@@ -68,7 +68,7 @@ required_roles = ["teams"]
 
 [[package.metadata.erlkonig.tools]]
 name = "teams_search"
-description = "Search resident live Teams messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Does not sync with Graph."
+description = "Search resident live Teams messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Does not sync with Graph. Reports truncation when capped."
 input_schema = "{\"type\":\"object\",\"properties\":{\"tenant\":{\"type\":\"string\",\"description\":\"Concrete tenant selector. Omit to search across all resident sources.\"},\"query\":{\"type\":\"string\",\"minLength\":1},\"literal\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Maximum hits (0 = unlimited).\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_teams_search"
 required_roles = ["teams"]

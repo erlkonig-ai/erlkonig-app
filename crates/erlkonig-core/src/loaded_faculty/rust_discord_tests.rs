@@ -1050,3 +1050,150 @@ fn discord_search_distinguishes_unrestricted_from_no_candidates() {
         assert!(result.notes[0].contains(&hash));
     }
 }
+
+#[test]
+fn discord_guest_truncation_scope_matches_hosted_byte_for_byte() {
+    let fx = DiscordFixture::new();
+    let mut seed = Fragment::empty();
+    let ch_frag = discord_model::channel_fragment("5001").unwrap();
+    let ch = ch_frag.root().unwrap();
+    seed += ch_frag;
+    let u_frag = discord_model::user_fragment("7001").unwrap();
+    let u = u_frag.root().unwrap();
+    let u_name = seed.put("Alice".to_owned());
+    seed += u_frag;
+    seed += entity! { _ @
+        metadata::tag: discord::kind_user_profile,
+        discord::user: u,
+        archive::author_name: u_name,
+    };
+
+    let t1 = Epoch::from_gregorian_utc(2026, 12, 31, 10, 0, 0, 0);
+    let t2 = Epoch::from_gregorian_utc(2026, 12, 31, 10, 1, 0, 0);
+    let t3 = Epoch::from_gregorian_utc(2026, 12, 31, 10, 2, 0, 0);
+    let t3_edit = Epoch::from_gregorian_utc(2026, 12, 31, 10, 3, 0, 0);
+
+    let m1_frag = discord_model::message_anchor_fragment("9101").unwrap();
+    let m1 = m1_frag.root().unwrap();
+    seed += m1_frag;
+    seed += entity! { _ @
+        metadata::tag: archive::kind_message,
+        discord::message: m1,
+        discord::channel: ch,
+        archive::author: u,
+        archive::content: "abcd older",
+        metadata::created_at: epoch_point(t1),
+    };
+
+    // Real trigram false candidate for literal query "abcd".
+    let m2_frag = discord_model::message_anchor_fragment("9102").unwrap();
+    let m2 = m2_frag.root().unwrap();
+    seed += m2_frag;
+    seed += entity! { _ @
+        metadata::tag: archive::kind_message,
+        discord::message: m2,
+        discord::channel: ch,
+        archive::author: u,
+        archive::content: "abc bcd",
+        metadata::created_at: epoch_point(t2),
+    };
+
+    // Newest message replying to m1 with two divergent latest versions.
+    let m3_frag = discord_model::message_anchor_fragment("9103").unwrap();
+    let m3 = m3_frag.root().unwrap();
+    seed += m3_frag;
+    for body in ["abcd newest one", "abcd newest two"] {
+        seed += entity! { _ @
+            metadata::tag: archive::kind_message,
+            discord::message: m3,
+            discord::channel: ch,
+            archive::author: u,
+            archive::content: body.to_owned(),
+            metadata::created_at: epoch_point(t3),
+            archive::edited_at: epoch_point(t3_edit),
+            archive::reply_to: m1,
+        };
+    }
+    fx.commit_discord(seed);
+    faculties::discord::index::index(&fx.storage).unwrap();
+
+    // discord_read: capped (both directions), since-filtered divergent pair, exact fit, unlimited.
+    for descending in [false, true] {
+        let capped = fx.assert_parity(
+            SYM_READ,
+            "discord_read",
+            &json!({"channel_id": "5001", "limit": 1, "descending": descending}),
+        );
+        assert!(capped.text.contains("reply to id=9101"));
+        assert_eq!(
+            capped.notes,
+            vec!["showing newest 1 of 4 Discord message version(s); pass a larger limit or limit=0 for all".to_owned()]
+        );
+    }
+    let only_divergent = fx.assert_parity(
+        SYM_READ,
+        "discord_read",
+        &json!({"channel_id": "5001", "since": "2026-12-31T10:02:00Z", "limit": 1}),
+    );
+    assert_eq!(
+        only_divergent.notes,
+        vec!["showing newest 1 of 2 Discord message version(s); pass a larger limit or limit=0 for all".to_owned()]
+    );
+    for limit in [4, 0] {
+        let full = fx.assert_parity(
+            SYM_READ,
+            "discord_read",
+            &json!({"channel_id": "5001", "limit": limit}),
+        );
+        assert!(full.notes.is_empty(), "limit={limit}: {:?}", full.notes);
+    }
+
+    // discord_search: BM25 and literal "abcd" (excluding "abc bcd" false candidate -> 3 total).
+    for (literal, order) in [(false, "top"), (true, "newest")] {
+        let capped = fx.assert_parity(
+            SYM_SEARCH,
+            "discord_search",
+            &json!({"query": "abcd", "channel_id": "5001", "literal": literal, "limit": 1}),
+        );
+        assert_eq!(
+            capped.notes,
+            vec![format!(
+                "showing {order} 1 of 3 matching Discord message version(s); pass a larger limit or limit=0 for all"
+            )]
+        );
+        for limit in [3, 0] {
+            let full = fx.assert_parity(
+                SYM_SEARCH,
+                "discord_search",
+                &json!({"query": "abcd", "channel_id": "5001", "literal": literal, "limit": limit}),
+            );
+            assert!(
+                full.notes.is_empty(),
+                "literal={literal} limit={limit}: {:?}",
+                full.notes
+            );
+        }
+    }
+
+    // Partial cover + capped search: unread foundation notes and truncation note stay in exact order.
+    let mut extra = Fragment::empty();
+    let extra_name = extra.put("unmaintained-scope".to_owned());
+    extra += entity! { metadata::name: extra_name };
+    let unread_hash = fx.raw_commit_discord(extra);
+    for (literal, order) in [(false, "top"), (true, "newest")] {
+        let partial = fx.assert_parity(
+            SYM_SEARCH,
+            "discord_search",
+            &json!({"query": "abcd", "channel_id": "5001", "literal": literal, "limit": 1}),
+        );
+        assert_eq!(partial.notes.len(), 3, "{:?}", partial.notes);
+        assert!(partial.notes[0].contains(&unread_hash));
+        assert!(partial.notes[1].contains(&unread_hash));
+        assert_eq!(
+            partial.notes[2],
+            format!(
+                "showing {order} 1 of 3 matching Discord message version(s); pass a larger limit or limit=0 for all"
+            )
+        );
+    }
+}

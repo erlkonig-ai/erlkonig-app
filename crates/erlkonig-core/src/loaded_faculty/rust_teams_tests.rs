@@ -1127,3 +1127,282 @@ fn check_guest_dispatch(keyed: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn teams_guest_truncation_scope_matches_hosted_byte_for_byte() {
+    let fx = TeamsFixture::new();
+    let mut phase1 = Fragment::empty();
+    let src_frag = teams_model::source_fragment("tenant-scope");
+    let src = src_frag.root().unwrap();
+    phase1 += src_frag;
+
+    let chat_h = phase1.put("chat-scope".to_owned());
+    let chat_frag = entity! {
+        metadata::tag: teams::kind_chat,
+        teams::source: src,
+        teams::chat_id: chat_h,
+    };
+    let chat = chat_frag.root().unwrap();
+    phase1 += chat_frag;
+
+    let msg_new_h = phase1.put("msg-new".to_owned());
+    let msg_new_frag = entity! {
+        metadata::tag: archive::kind_message,
+        teams::chat: chat,
+        teams::message_id: msg_new_h,
+    };
+    let msg_new = msg_new_frag.root().unwrap();
+    phase1 += msg_new_frag;
+
+    // Shared attachment referenced by BOTH unordered live versions of msg-new.
+    let att_shared_sid = phase1.put("shared-1".to_owned());
+    let att_shared_kind = phase1.put("attachment".to_owned());
+    let att_shared_name = phase1.put("shared.pdf".to_owned());
+    let att_shared_frag = entity! {
+        teams::attachment_message: msg_new,
+        archive::attachment_source_id: att_shared_sid,
+        teams::attachment_kind: att_shared_kind,
+        archive::attachment_name: att_shared_name,
+    };
+    let att_shared = att_shared_frag.root().unwrap();
+    phase1 += att_shared_frag;
+
+    let t_new = Epoch::from_gregorian_str("2026-12-31T10:10:00Z").unwrap();
+    let present = phase1.put("present".to_owned());
+    let author = phase1.put("Tester".to_owned());
+    let c_new_a = phase1.put("abcd newest alpha".to_owned());
+    let c_new_b = phase1.put("abcd newest beta".to_owned());
+    let obs_a = entity! { _ @
+        metadata::tag: teams::kind_message_observation,
+        teams::message: msg_new,
+        metadata::created_at: epoch_point(t_new),
+        teams::modified_at: epoch_point(t_new),
+        teams::message_state: present,
+        archive::content: c_new_a,
+        teams::author_name: author,
+        archive::attachment: att_shared,
+    };
+    let obs_a_id = obs_a.root().unwrap();
+    let obs_b = entity! { _ @
+        metadata::tag: teams::kind_message_observation,
+        teams::message: msg_new,
+        metadata::created_at: epoch_point(t_new),
+        teams::modified_at: epoch_point(t_new),
+        teams::message_state: present,
+        archive::content: c_new_b,
+        teams::author_name: author,
+        archive::attachment: att_shared,
+    };
+    let obs_b_id = obs_b.root().unwrap();
+    let page1 = teams_model::coverage_fragment(
+        src,
+        1,
+        [],
+        "https://graph.example/p1",
+        "https://graph.example/p2",
+        "delta",
+        [obs_a_id, obs_b_id],
+    )
+    .unwrap();
+    let page1_id = page1.root().unwrap();
+    phase1 += obs_a;
+    phase1 += obs_b;
+    phase1 += page1;
+    fx.commit_teams(phase1);
+    faculties::teams::index::index(&fx.storage).unwrap();
+
+    // Phase 1: single conflicting logical message with 2 live versions sharing 1 attachment.
+    let read1 = fx.assert_parity(SYM_READ, "teams_read", &json!({"limit": 1}));
+    assert!(read1.text.contains("abcd newest alpha") && read1.text.contains("abcd newest beta"));
+    assert!(read1.notes.is_empty(), "{:?}", read1.notes);
+
+    let att1 = fx.assert_parity(
+        SYM_ATTACHMENTS_LIST,
+        "teams_attachments_list",
+        &json!({"limit": 1}),
+    );
+    assert!(att1.text.contains("attachment=attachment:shared-1"));
+    assert!(att1.notes.is_empty(), "{:?}", att1.notes);
+
+    for (literal, order) in [(false, "top"), (true, "newest")] {
+        let search1 = fx.assert_parity(
+            SYM_SEARCH,
+            "teams_search",
+            &json!({"query": "abcd", "literal": literal, "limit": 1}),
+        );
+        assert_eq!(
+            search1.notes,
+            vec![format!(
+                "showing {order} 1 of 2 matching Teams message version(s); pass a larger limit or limit=0 for all"
+            )]
+        );
+    }
+
+    // Phase 2: add one older matching message with its own attachment, plus a real trigram
+    // false candidate ("abc bcd") for literal query "abcd".
+    let mut phase2 = Fragment::empty();
+    let msg_old_h = phase2.put("msg-old".to_owned());
+    let msg_old_frag = entity! {
+        metadata::tag: archive::kind_message,
+        teams::chat: chat,
+        teams::message_id: msg_old_h,
+    };
+    let msg_old = msg_old_frag.root().unwrap();
+    phase2 += msg_old_frag;
+
+    let att_old_sid = phase2.put("old-2".to_owned());
+    let att_old_kind = phase2.put("attachment".to_owned());
+    let att_old_name = phase2.put("old.pdf".to_owned());
+    let att_old_frag = entity! {
+        teams::attachment_message: msg_old,
+        archive::attachment_source_id: att_old_sid,
+        teams::attachment_kind: att_old_kind,
+        archive::attachment_name: att_old_name,
+    };
+    let att_old = att_old_frag.root().unwrap();
+    phase2 += att_old_frag;
+
+    let msg_false_h = phase2.put("msg-false".to_owned());
+    let msg_false_frag = entity! {
+        metadata::tag: archive::kind_message,
+        teams::chat: chat,
+        teams::message_id: msg_false_h,
+    };
+    let msg_false = msg_false_frag.root().unwrap();
+    phase2 += msg_false_frag;
+
+    let t_old = Epoch::from_gregorian_str("2026-12-31T10:05:00Z").unwrap();
+    let t_false = Epoch::from_gregorian_str("2026-12-31T10:01:00Z").unwrap();
+    let present2 = phase2.put("present".to_owned());
+    let author2 = phase2.put("Tester".to_owned());
+    let c_old = phase2.put("abcd older match".to_owned());
+    let c_false = phase2.put("abc bcd".to_owned());
+    let obs_old = entity! { _ @
+        metadata::tag: teams::kind_message_observation,
+        teams::message: msg_old,
+        metadata::created_at: epoch_point(t_old),
+        teams::modified_at: epoch_point(t_old),
+        teams::message_state: present2,
+        archive::content: c_old,
+        teams::author_name: author2,
+        archive::attachment: att_old,
+    };
+    let obs_old_id = obs_old.root().unwrap();
+    let obs_false = entity! { _ @
+        metadata::tag: teams::kind_message_observation,
+        teams::message: msg_false,
+        metadata::created_at: epoch_point(t_false),
+        teams::modified_at: epoch_point(t_false),
+        teams::message_state: present2,
+        archive::content: c_false,
+        teams::author_name: author2,
+    };
+    let obs_false_id = obs_false.root().unwrap();
+    let page2 = teams_model::coverage_fragment(
+        src,
+        2,
+        [page1_id],
+        "https://graph.example/p2",
+        "https://graph.example/p3",
+        "delta",
+        [obs_old_id, obs_false_id],
+    )
+    .unwrap();
+    phase2 += obs_old;
+    phase2 += obs_false;
+    phase2 += page2;
+    fx.commit_teams(phase2);
+    faculties::teams::index::index(&fx.storage).unwrap();
+
+    // teams_read: at limit=1 (both directions) with since=10:05:00Z, renders both versions of
+    // msg-new and reports 1 of 2 messages; exact fit at 2 and unlimited at 0 are quiet.
+    for descending in [false, true] {
+        let capped = fx.assert_parity(
+            SYM_READ,
+            "teams_read",
+            &json!({"since": "2026-12-31T10:05:00Z", "limit": 1, "descending": descending}),
+        );
+        assert!(capped.text.contains("abcd newest alpha") && capped.text.contains("abcd newest beta"));
+        assert!(!capped.text.contains("abcd older match"));
+        assert_eq!(
+            capped.notes,
+            vec!["showing newest 1 of 2 Teams message(s); pass a larger limit or limit=0 for all".to_owned()]
+        );
+    }
+    for limit in [2, 0] {
+        let full = fx.assert_parity(
+            SYM_READ,
+            "teams_read",
+            &json!({"since": "2026-12-31T10:05:00Z", "limit": limit}),
+        );
+        assert!(full.notes.is_empty(), "limit={limit}: {:?}", full.notes);
+    }
+
+    // teams_attachments_list: 1 of 2 occurrences at limit=1; exact fit at 2 and unlimited at 0 quiet.
+    let att_capped = fx.assert_parity(
+        SYM_ATTACHMENTS_LIST,
+        "teams_attachments_list",
+        &json!({"limit": 1}),
+    );
+    assert_eq!(
+        att_capped.notes,
+        vec!["showing newest 1 of 2 Teams attachment(s); pass a larger limit or limit=0 for all".to_owned()]
+    );
+    for limit in [2, 0] {
+        let full = fx.assert_parity(
+            SYM_ATTACHMENTS_LIST,
+            "teams_attachments_list",
+            &json!({"limit": limit}),
+        );
+        assert!(full.notes.is_empty(), "limit={limit}: {:?}", full.notes);
+    }
+
+    // teams_search: 3 matching versions (excluding "abc bcd" trigram false candidate).
+    for (literal, order) in [(false, "top"), (true, "newest")] {
+        let capped = fx.assert_parity(
+            SYM_SEARCH,
+            "teams_search",
+            &json!({"query": "abcd", "literal": literal, "limit": 1}),
+        );
+        assert_eq!(
+            capped.notes,
+            vec![format!(
+                "showing {order} 1 of 3 matching Teams message version(s); pass a larger limit or limit=0 for all"
+            )]
+        );
+        for limit in [3, 0] {
+            let full = fx.assert_parity(
+                SYM_SEARCH,
+                "teams_search",
+                &json!({"query": "abcd", "literal": literal, "limit": limit}),
+            );
+            assert!(
+                full.notes.is_empty(),
+                "literal={literal} limit={limit}: {:?}",
+                full.notes
+            );
+        }
+    }
+
+    // Partial cover + capped search: unread foundation notes and truncation note match in order.
+    let mut extra = Fragment::empty();
+    let extra_name = extra.put("unmaintained-scope".to_owned());
+    extra += entity! { metadata::name: extra_name };
+    let unread_hash = fx.raw_commit_teams(extra);
+    for (literal, order) in [(false, "top"), (true, "newest")] {
+        let partial = fx.assert_parity(
+            SYM_SEARCH,
+            "teams_search",
+            &json!({"query": "abcd", "literal": literal, "limit": 1}),
+        );
+        assert_eq!(partial.notes.len(), 3, "{:?}", partial.notes);
+        assert!(partial.notes[0].contains(&unread_hash));
+        assert!(partial.notes[1].contains(&unread_hash));
+        assert_eq!(
+            partial.notes[2],
+            format!(
+                "showing {order} 1 of 3 matching Teams message version(s); pass a larger limit or limit=0 for all"
+            )
+        );
+    }
+}

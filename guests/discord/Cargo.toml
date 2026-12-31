@@ -49,7 +49,7 @@ required_roles = ["discord"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_read"
-description = "Read resident Discord observations, including divergent latest versions. Each message line carries its Discord message id (id=...), which discord_send takes as reply_to; a reply says which message it replies to: that message's id, and its author and first words when it is stored. No token or network access required; call discord_pull explicitly for fresh data."
+description = "Read resident Discord observations, including divergent latest versions. Each message line carries its Discord message id (id=...), which discord_send takes as reply_to; a reply says which message it replies to: that message's id, and its author and first words when it is stored. No token or network access required; call discord_pull explicitly for fresh data. Reports truncation when capped."
 input_schema = "{\"type\":\"object\",\"properties\":{\"channel_id\":{\"type\":\"string\"},\"since\":{\"type\":\"string\",\"description\":\"RFC3339 timestamp.\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Newest N messages; 0 means unlimited.\"},\"descending\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_read"
 required_roles = ["discord"]
@@ -79,7 +79,7 @@ write_roles = ["discord"]
 
 [[package.metadata.erlkonig.tools]]
 name = "discord_search"
-description = "Search resident live Discord messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Includes text messages, exclusive voice messages, and spoken utterance transcripts; excludes superseded pre-edit versions and empty presence notices. No network access."
+description = "Search resident live Discord messages by BM25 word tokens, or case-insensitive substring when literal is true (backed by attached BM25/trigram covers). Includes text messages, exclusive voice messages, and spoken utterance transcripts; excludes superseded pre-edit versions and empty presence notices. No network access. Reports truncation when capped."
 input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1},\"channel_id\":{\"type\":\"string\",\"description\":\"Optional Discord channel snowflake to restrict hits to.\"},\"literal\":{\"type\":\"boolean\",\"default\":false},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":20,\"description\":\"Maximum hits (0 = unlimited).\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
 entry_symbol = "erlkonig_discord_search"
 required_roles = ["discord"]
