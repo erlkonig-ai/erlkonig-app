@@ -84,6 +84,9 @@ fn default_pose_pair_max_skew_ms() -> u64 { 100 }
 fn default_intent_ttl_s() -> f64 { 600.0 }
 fn default_probe_timeout_ms() -> u64 { 2_000 }
 fn default_reconnect_backoff_ms() -> u64 { 500 }
+fn default_feed_forward_lead_s() -> f64 { 0.0 }
+fn default_feed_forward_max_speed_deg_s() -> f64 { 60.0 }
+fn default_feed_forward_jump_reset_deg() -> f64 { 25.0 }
 
 /// Operator-supplied configuration for `--gaze-reflex-config <ABSOLUTE_JSON_PATH>`.
 #[derive(Clone, Deserialize)]
@@ -94,6 +97,9 @@ pub struct GazeReflexConfig {
     pub(crate) prober_override: Option<Arc<dyn GazeProber>>,
     pub workspace: String,
     pub soma_url: String,
+    /// Static override cue for mock/offline testing only. When `Some`, this takes
+    /// precedence over `Body::intent()` so dynamic `rest` commands written to the pile
+    /// CANNOT override it (`Astra 37290acc`). Leave `None` for any live physical run.
     #[serde(default)]
     pub fixed_intent: Option<String>,
     #[serde(default = "default_attn_width")]
@@ -146,6 +152,17 @@ pub struct GazeReflexConfig {
     pub reconnect_backoff_ms: u64,
     #[serde(default)]
     pub dry_run: bool,
+    /// Optional 3-point world-frame angular velocity feed-forward lead time in seconds
+    /// (`0.0` disables feed-forward; recommended `~1.5 / hz`, e.g. `0.30` at `5 Hz`, per `71416bc7`).
+    #[serde(default = "default_feed_forward_lead_s")]
+    pub feed_forward_lead_s: f64,
+    /// Speed cap (`deg/s`) on each axis of the 3-point velocity estimate (`default 60.0`).
+    #[serde(default = "default_feed_forward_max_speed_deg_s")]
+    pub feed_forward_max_speed_deg_s: f64,
+    /// Single-tick target angle jump (`deg`) that resets velocity history so step jumps
+    /// never overshoot (`default 25.0`).
+    #[serde(default = "default_feed_forward_jump_reset_deg")]
+    pub feed_forward_jump_reset_deg: f64,
 }
 
 impl std::fmt::Debug for GazeReflexConfig {
@@ -262,6 +279,22 @@ impl GazeReflexConfig {
         ensure!(
             self.intent_ttl_s.is_finite() && self.intent_ttl_s > 0.0,
             "gaze-reflex intent_ttl_s must be finite and > 0"
+        );
+        ensure!(
+            self.feed_forward_lead_s.is_finite() && (0.0..=1.0).contains(&self.feed_forward_lead_s),
+            "gaze-reflex feed_forward_lead_s must be finite in [0.0, 1.0]"
+        );
+        ensure!(
+            self.feed_forward_max_speed_deg_s.is_finite()
+                && self.feed_forward_max_speed_deg_s > 0.0
+                && self.feed_forward_max_speed_deg_s <= 360.0,
+            "gaze-reflex feed_forward_max_speed_deg_s must be finite in (0, 360]"
+        );
+        ensure!(
+            self.feed_forward_jump_reset_deg.is_finite()
+                && self.feed_forward_jump_reset_deg > 0.0
+                && self.feed_forward_jump_reset_deg <= 180.0,
+            "gaze-reflex feed_forward_jump_reset_deg must be finite in (0, 180]"
         );
         ensure!(
             self.reconnect_backoff_ms > 0,
@@ -427,35 +460,143 @@ fn orient(mut pose: Pose, angles_yaw_pitch: [f64; 2]) -> Pose {
     pose
 }
 
-fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f32, f32)> {
+fn ray_to_head_delta(ray: [f64; 3]) -> Result<(f64, f64)> {
     ensure!(
         ray.iter().all(|v| v.is_finite()) && ray[0] > 0.0,
         "invalid head ray {ray:?}"
     );
-    let dyaw = ray[1].atan2(ray[0]) as f32;
-    let dpitch = (-ray[2]).atan2(ray[0].hypot(ray[1])) as f32;
+    let dyaw = ray[1].atan2(ray[0]);
+    let dpitch = (-ray[2]).atan2(ray[0].hypot(ray[1]));
     Ok((dpitch, dyaw))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_delta_clamped(
     current_pose: Pose,
-    dpitch_rad: f32,
-    dyaw_rad: f32,
+    dpitch_rad: f64,
+    dyaw_rad: f64,
+    ff_pitch_rad: f64,
+    ff_yaw_rad: f64,
     kp: f64,
     max_step_rad: f64,
     yaw_limit_rad: f64,
     pitch_up_limit_rad: f64,
     pitch_down_limit_rad: f64,
 ) -> Result<([f64; 2], Pose)> {
-    ensure!(dpitch_rad.is_finite() && dyaw_rad.is_finite(), "nonfinite delta");
+    ensure!(
+        dpitch_rad.is_finite()
+            && dyaw_rad.is_finite()
+            && ff_pitch_rad.is_finite()
+            && ff_yaw_rad.is_finite(),
+        "nonfinite delta"
+    );
     let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(&current_pose);
     ensure!(cur_pitch.is_finite() && cur_yaw.is_finite(), "nonfinite pose");
-    let step_pitch = (kp * dpitch_rad as f64).clamp(-max_step_rad, max_step_rad);
-    let step_yaw = (kp * dyaw_rad as f64).clamp(-max_step_rad, max_step_rad);
+    let step_pitch = (kp * dpitch_rad + ff_pitch_rad).clamp(-max_step_rad, max_step_rad);
+    let step_yaw = (kp * dyaw_rad + ff_yaw_rad).clamp(-max_step_rad, max_step_rad);
     let target_yaw = (cur_yaw + step_yaw).clamp(-yaw_limit_rad, yaw_limit_rad);
     let target_pitch = (cur_pitch + step_pitch).clamp(-pitch_up_limit_rad, pitch_down_limit_rad);
     Ok(([target_yaw, target_pitch], orient(current_pose, [target_yaw, target_pitch])))
+}
+
+/// Bounded 3-point world-frame angular velocity estimator (`71416bc7`).
+/// Fits OLS `(vyaw, vpitch)` over up to 3 consecutive valid observations in world
+/// coordinates `(cur_yaw + dyaw, cur_pitch + dpitch)` using monotonic Soma capture
+/// timestamps, resetting cleanly on cue/epoch change, stale gaps, or step jumps.
+#[derive(Default)]
+struct GazeVelocityTracker {
+    cue: Option<ActiveCue>,
+    epoch: Option<u64>,
+    /// `(capture_mono_ns, world_yaw_rad, world_pitch_rad)`
+    samples: VecDeque<(u64, f64, f64)>,
+}
+
+impl GazeVelocityTracker {
+    fn reset(&mut self) {
+        self.cue = None;
+        self.epoch = None;
+        self.samples.clear();
+    }
+
+    /// Record a valid world-frame target observation and return the clamped
+    /// `(ff_pitch_rad, ff_yaw_rad)` feed-forward lead delta for `lead_s`.
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        cue: &ActiveCue,
+        epoch: u64,
+        capture_mono_ns: u64,
+        world_yaw_rad: f64,
+        world_pitch_rad: f64,
+        lead_s: f64,
+        max_speed_rad_s: f64,
+        jump_reset_rad: f64,
+        max_gap_s: f64,
+    ) -> (f64, f64) {
+        if !world_yaw_rad.is_finite()
+            || !world_pitch_rad.is_finite()
+            || !lead_s.is_finite()
+            || lead_s <= 0.0
+        {
+            self.reset();
+            return (0.0, 0.0);
+        }
+        let context_changed = self.cue.as_ref() != Some(cue) || self.epoch != Some(epoch);
+        if context_changed {
+            self.samples.clear();
+            self.cue = Some(cue.clone());
+            self.epoch = Some(epoch);
+        } else if let Some(&(prev_ns, prev_yaw, prev_pitch)) = self.samples.back() {
+            if capture_mono_ns <= prev_ns {
+                self.samples.clear();
+            } else {
+                let dt_s = (capture_mono_ns - prev_ns) as f64 * 1e-9;
+                let jumped = (world_yaw_rad - prev_yaw).abs() > jump_reset_rad
+                    || (world_pitch_rad - prev_pitch).abs() > jump_reset_rad;
+                if dt_s > max_gap_s || jumped {
+                    self.samples.clear();
+                }
+            }
+        }
+        if self.samples.len() == 3 {
+            self.samples.pop_front();
+        }
+        self.samples
+            .push_back((capture_mono_ns, world_yaw_rad, world_pitch_rad));
+
+        let n = self.samples.len();
+        if n < 3 {
+            return (0.0, 0.0);
+        }
+        let t0 = self.samples[0].0;
+        let nf = n as f64;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        let mut sum_p = 0.0;
+        for &(t, y, p) in &self.samples {
+            sum_x += (t - t0) as f64 * 1e-9;
+            sum_y += y;
+            sum_p += p;
+        }
+        let mean_x = sum_x / nf;
+        let mean_y = sum_y / nf;
+        let mean_p = sum_p / nf;
+        let mut denom = 0.0;
+        let mut num_y = 0.0;
+        let mut num_p = 0.0;
+        for &(t, y, p) in &self.samples {
+            let dx = (t - t0) as f64 * 1e-9 - mean_x;
+            denom += dx * dx;
+            num_y += dx * (y - mean_y);
+            num_p += dx * (p - mean_p);
+        }
+        if denom <= 1e-9 {
+            return (0.0, 0.0);
+        }
+        let vyaw = (num_y / denom).clamp(-max_speed_rad_s, max_speed_rad_s);
+        let vpitch = (num_p / denom).clamp(-max_speed_rad_s, max_speed_rad_s);
+        (vpitch * lead_s, vyaw * lead_s)
+    }
 }
 
 fn now_unix_s() -> f64 {
@@ -485,8 +626,41 @@ fn is_rest_command(text: &str) -> bool {
     matches!(stripped, "hold" | "hold still" | "rest" | "stop" | "sleep" | "none")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PostProbeGate {
+    Stopped,
+    Hold,
+    Proceed(ActiveCue),
+}
+
+/// Re-read the active cue via `read_cue` and check `stop` immediately *after* the
+/// async cue read resolves (`Astra 37290acc`), before anchor retention or `/motion/goto`.
+async fn verify_post_probe_cue_and_stop<F, Fut>(
+    pre_cue: &ActiveCue,
+    stop: &tokio::sync::watch::Receiver<bool>,
+    read_cue: F,
+) -> PostProbeGate
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<ActiveCue>>>,
+{
+    if *stop.borrow() {
+        return PostProbeGate::Stopped;
+    }
+    let post_cue = match read_cue().await {
+        Ok(Some(c)) if c == *pre_cue => c,
+        Ok(_) | Err(_) => return PostProbeGate::Hold,
+    };
+    if *stop.borrow() {
+        return PostProbeGate::Stopped;
+    }
+    PostProbeGate::Proceed(post_cue)
+}
+
 /// Read the active cue via `faculties::body::Body::intent()` (complete typed read,
 /// returning `Err` if a newer foundation is missing) without retaining any store lock.
+/// Note (`Astra 37290acc`): when `config.fixed_intent` is `Some`, it returns before
+/// querying `Body::intent()`, so dynamic `rest` commands cannot override a fixed cue.
 async fn read_active_cue_async(
     config: &GazeReflexConfig,
     storage: &Storage,
@@ -864,8 +1038,19 @@ async fn run_loop(
         })
     };
 
+    if config.fixed_intent.is_some() && !config.dry_run {
+        eprintln!(
+            "gaze-reflex: fixed_intent is configured; dynamic Body::intent() rest commands will not override it (use only for mock/static setups)"
+        );
+    }
+    let ff_lead_s = config.feed_forward_lead_s;
+    let ff_max_speed_rad_s = config.feed_forward_max_speed_deg_s.to_radians();
+    let ff_jump_reset_rad = config.feed_forward_jump_reset_deg.to_radians();
+    let ff_max_gap_s = (3.0 / config.hz).max(0.5);
+
     let mut lens: Option<Lens> = None;
     let mut novelty = AnchoredNovelty::default();
+    let mut velocity = GazeVelocityTracker::default();
     let mut last_frame: Option<(u64, u64)> = None;
 
     while !*stop.borrow() {
@@ -876,6 +1061,7 @@ async fn run_loop(
             Ok(Some(c)) => c,
             Ok(None) => {
                 novelty.invalidate();
+                velocity.reset();
                 publish_status(&status, true, "holding", &counters, None);
                 if sleep_or_stop(tick_period, &mut stop).await {
                     break;
@@ -884,6 +1070,7 @@ async fn run_loop(
             }
             Err(err) => {
                 novelty.invalidate();
+                velocity.reset();
                 publish_status(&status, true, "holding", &counters, Some(format!("intent read: {err:#}")));
                 if sleep_or_stop(backoff, &mut stop).await {
                     break;
@@ -899,6 +1086,7 @@ async fn run_loop(
                 let _ = ring.lock().unwrap_or_else(|p| p.into_inner()).push(st);
                 if !torque {
                     novelty.invalidate();
+                velocity.reset();
                     publish_status(&status, true, "holding", &counters, None);
                     if sleep_or_stop(tick_period, &mut stop).await {
                         break;
@@ -908,6 +1096,7 @@ async fn run_loop(
             }
             Err(err) => {
                 novelty.invalidate();
+                velocity.reset();
                 lens = None;
                 counters.reconnects += 1;
                 publish_status(
@@ -933,6 +1122,7 @@ async fn run_loop(
             Ok(f) => f,
             Err(err) => {
                 novelty.invalidate();
+                velocity.reset();
                 counters.reconnects += 1;
                 publish_status(
                     &status,
@@ -980,6 +1170,7 @@ async fn run_loop(
         };
         if !capture_state.torque {
             novelty.invalidate();
+                velocity.reset();
             publish_status(&status, true, "holding", &counters, None);
             if sleep_or_stop(tick_period.saturating_sub(tick_start.elapsed()), &mut stop).await {
                 break;
@@ -1012,6 +1203,7 @@ async fn run_loop(
         let probe_out = match probe_res {
             Ok(Ok(GazeProbeResult::Unbound)) => {
                 novelty.invalidate();
+                velocity.reset();
                 publish_status(&status, true, "waiting_model", &counters, None);
                 if sleep_or_stop(backoff, &mut stop).await {
                     break;
@@ -1021,6 +1213,7 @@ async fn run_loop(
             Ok(Ok(out)) => out,
             Ok(Err(err)) => {
                 novelty.invalidate();
+                velocity.reset();
                 publish_status(
                     &status,
                     true,
@@ -1035,6 +1228,7 @@ async fn run_loop(
             }
             Err(join_err) => {
                 novelty.invalidate();
+                velocity.reset();
                 publish_status(
                     &status,
                     true,
@@ -1050,22 +1244,28 @@ async fn run_loop(
         };
 
         // 5. Post-inference re-check BEFORE dispatching POST /motion/goto or retaining anchor
-        //    (Astra 99f60755 & Pisib afa8cb88: catches rest, expiry, cue change, incomplete
-        //    read, torque-off, cancellation, and frame aging during GPU execution).
-        if *stop.borrow() {
-            novelty.invalidate();
-            break;
-        }
-        let post_cue = match read_active_cue_async(&config, &session.storage).await {
-            Ok(Some(c)) if c == pre_cue => c,
-            Ok(_) | Err(_) => {
+        //    (Astra 99f60755, Astra 37290acc & Pisib afa8cb88: catches rest, expiry, cue change,
+        //    incomplete read, torque-off, shutdown during cue await, and frame aging).
+        let post_cue = match verify_post_probe_cue_and_stop(&pre_cue, &stop, || {
+            read_active_cue_async(&config, &session.storage)
+        })
+        .await
+        {
+            PostProbeGate::Stopped => {
                 novelty.invalidate();
+                velocity.reset();
+                break;
+            }
+            PostProbeGate::Hold => {
+                novelty.invalidate();
+                velocity.reset();
                 publish_status(&status, true, "holding", &counters, None);
                 if sleep_or_stop(tick_period.saturating_sub(tick_start.elapsed()), &mut stop).await {
                     break;
                 }
                 continue;
             }
+            PostProbeGate::Proceed(c) => c,
         };
         let latest_torque = ring
             .lock()
@@ -1075,6 +1275,7 @@ async fn run_loop(
             .is_some_and(|st| st.torque);
         if !latest_torque {
             novelty.invalidate();
+                velocity.reset();
             publish_status(&status, true, "holding", &counters, None);
             if sleep_or_stop(tick_period.saturating_sub(tick_start.elapsed()), &mut stop).await {
                 break;
@@ -1094,6 +1295,7 @@ async fn run_loop(
         match probe_out {
             GazeProbeResult::Unbound => unreachable!(),
             GazeProbeResult::NoveltyHold { .. } => {
+                velocity.reset();
                 novelty.consecutive_skips = novelty.consecutive_skips.saturating_add(1);
                 counters.holds_static += 1;
                 publish_status(&status, true, "watching", &counters, None);
@@ -1106,6 +1308,7 @@ async fn run_loop(
                 ..
             } => {
                 if should_hold {
+                    velocity.reset();
                     counters.holds_attn += 1;
                     // Static empty-room anchor skips redundant LLM passes until scene/cue changes.
                     novelty.anchor = Some(anchor);
@@ -1117,8 +1320,22 @@ async fn run_loop(
                 } else {
                     let ray = lens.as_ref().unwrap().head_ray(u, v)?;
                     let (dpitch, dyaw) = ray_to_head_delta(ray)?;
-                    let is_settled =
-                        (dpitch as f64).abs() <= settle_rad && (dyaw as f64).abs() <= settle_rad;
+                    let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(&capture_state.head_pose);
+                    let (ff_pitch, ff_yaw) = velocity.observe(
+                        &post_cue,
+                        frame.stamp.epoch,
+                        frame.stamp.capture_mono_ns,
+                        cur_yaw + dyaw,
+                        cur_pitch + dpitch,
+                        ff_lead_s,
+                        ff_max_speed_rad_s,
+                        ff_jump_reset_rad,
+                        ff_max_gap_s,
+                    );
+                    let is_settled = dpitch.abs() <= settle_rad
+                        && dyaw.abs() <= settle_rad
+                        && ff_pitch.abs() <= settle_rad
+                        && ff_yaw.abs() <= settle_rad;
                     if is_settled {
                         novelty.anchor = Some(anchor);
                         novelty.cue = Some(post_cue);
@@ -1126,12 +1343,15 @@ async fn run_loop(
                         novelty.settled = true;
                         novelty.consecutive_skips = 0;
                     } else {
+                        // Moving target: drop static novelty anchor while keeping velocity history!
                         novelty.invalidate();
                     }
                     let (_angles, target_pose) = apply_delta_clamped(
                         capture_state.head_pose,
                         dpitch,
                         dyaw,
+                        ff_pitch,
+                        ff_yaw,
                         config.kp,
                         max_step_rad,
                         yaw_limit_rad,
@@ -1285,4 +1505,286 @@ mod tests {
         // Capture at t=100.13 has >0.10s skew to both A and B -> declined cleanly.
         assert!(ring.pose_at(100.13, 0.10).is_none());
     }
+
+
+    #[test]
+    fn velocity_tracker_cuts_sweep_lag_holds_noisy_still_and_resets_on_jump_or_cue_change() {
+        let cue_a = ActiveCue {
+            id: None,
+            text: "look at the face".into(),
+        };
+        let cue_b = ActiveCue {
+            id: None,
+            text: "look at the guitar".into(),
+        };
+        let dt_ns = 200_000_000u64; // 5 Hz
+        let max_step = 15.0f64.to_radians();
+        let yaw_lim = 35.0f64.to_radians();
+        let pitch_up = 12.0f64.to_radians();
+        let pitch_dn = 20.0f64.to_radians();
+        let max_speed = 60.0f64.to_radians();
+        let jump_reset = 25.0f64.to_radians();
+
+        let run_sim = |lead_s: f64| -> (f64, f64, f64) {
+            let mut tracker = GazeVelocityTracker::default();
+            let mut head_yaw = -25.0f64.to_radians();
+            let mut sweep_sq_err = 0.0f64;
+            let mut sweep_n = 0usize;
+            let mut t_ns = 1_000_000_000u64;
+
+            // Phase 1: 10 ticks sweeping at +30 deg/s (-25 deg -> +29 deg)
+            for k in 0..10 {
+                let target_yaw = (-25.0 + 30.0 * (k as f64) * 0.2).to_radians();
+                let dyaw = target_yaw - head_yaw;
+                let (ff_p, ff_y) = tracker.observe(
+                    &cue_a,
+                    1,
+                    t_ns,
+                    head_yaw + dyaw,
+                    0.0,
+                    lead_s,
+                    max_speed,
+                    jump_reset,
+                    0.6,
+                );
+                let pose = orient(
+                    [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    [head_yaw, 0.0],
+                );
+                let ([next_yaw, _], _) = apply_delta_clamped(
+                    pose, 0.0, dyaw, ff_p, ff_y, 0.7, max_step, yaw_lim, pitch_up, pitch_dn,
+                )
+                .unwrap();
+                // Measure error at next tick arrival (target has advanced +6 deg during 200 ms goto)
+                let next_target = (-25.0 + 30.0 * ((k + 1) as f64) * 0.2).to_radians();
+                if k >= 3 {
+                    let err_deg = (next_yaw - next_target).to_degrees();
+                    sweep_sq_err += err_deg * err_deg;
+                    sweep_n += 1;
+                }
+                head_yaw = next_yaw;
+                t_ns += dt_ns;
+            }
+            let sweep_rms_deg = (sweep_sq_err / sweep_n as f64).sqrt();
+
+            // Phase 2: 50 deg step jump (+29 deg -> -21 deg): velocity must reset to 0!
+            let jump_target = (-21.0f64).to_radians();
+            let dyaw_jump = jump_target - head_yaw;
+            let (ff_pj, ff_yj) = tracker.observe(
+                &cue_a,
+                1,
+                t_ns,
+                head_yaw + dyaw_jump,
+                0.0,
+                lead_s,
+                max_speed,
+                jump_reset,
+                0.6,
+            );
+            t_ns += dt_ns;
+
+            // Phase 3: Still target at 0 deg with +-0.75 deg alternating observation noise
+            tracker.reset();
+            let mut max_still_deg = 0.0f64;
+            let mut still_head = 0.0f64;
+            for k in 0..8 {
+                let noise: f64 = if k % 2 == 0 { 0.75 } else { -0.75 };
+                let obs = noise.to_radians();
+                let dyaw = obs - still_head;
+                let (ff_p, ff_y) = tracker.observe(
+                    &cue_a,
+                    1,
+                    t_ns,
+                    still_head + dyaw,
+                    0.0,
+                    lead_s,
+                    max_speed,
+                    jump_reset,
+                    0.6,
+                );
+                let pose = orient(
+                    [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    [still_head, 0.0],
+                );
+                let ([next_yaw, _], _) = apply_delta_clamped(
+                    pose, 0.0, dyaw, ff_p, ff_y, 0.7, max_step, yaw_lim, pitch_up, pitch_dn,
+                )
+                .unwrap();
+                max_still_deg = max_still_deg.max(next_yaw.to_degrees().abs());
+                still_head = next_yaw;
+                t_ns += dt_ns;
+            }
+            assert_eq!(ff_pj, 0.0);
+            (sweep_rms_deg, ff_yj.to_degrees().abs(), max_still_deg)
+        };
+
+        let (base_rms, _, _) = run_sim(0.0);
+        let (ff_rms, jump_ff_deg, max_still_deg) = run_sim(0.30);
+        assert!(
+            ff_rms * 2.0 < base_rms,
+            "3-point feed-forward must cut sweep RMS > 2x (base={base_rms:.2} deg, ff={ff_rms:.2} deg)"
+        );
+        assert_eq!(
+            jump_ff_deg, 0.0,
+            "50 deg jump must reset velocity cleanly with zero velocity overshoot"
+        );
+        assert!(
+            max_still_deg < 1.5,
+            "noisy still target must stay calm under 3-point OLS (max={max_still_deg:.2} deg)"
+        );
+
+        // Cue change and epoch change must immediately zero velocity (after 3-point warmup).
+        let mut tr = GazeVelocityTracker::default();
+        let (_, v0) = tr.observe(&cue_a, 1, 1_000_000_000, 0.0, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        let (_, v1) = tr.observe(&cue_a, 1, 1_200_000_000, 0.1, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        let (_, v2) = tr.observe(&cue_a, 1, 1_400_000_000, 0.2, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        assert_eq!(v0, 0.0);
+        assert_eq!(v1, 0.0, "2-point window must wait for 3rd sample");
+        assert!(v2 > 0.05);
+        let (_, v_cue) = tr.observe(&cue_b, 1, 1_600_000_000, 0.3, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        assert_eq!(v_cue, 0.0, "cue change must reset velocity");
+        let _ = tr.observe(&cue_b, 1, 1_800_000_000, 0.4, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        let (_, v_b3) = tr.observe(&cue_b, 1, 2_000_000_000, 0.5, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        assert!(v_b3 > 0.05);
+        let (_, v_ep) = tr.observe(&cue_b, 2, 2_200_000_000, 0.6, 0.0, 0.3, max_speed, jump_reset, 0.6);
+        assert_eq!(v_ep, 0.0, "epoch change must reset velocity");
+
+        // Config validation rejects invalid feed-forward bounds.
+        let mut bad = sample_cfg();
+        bad["feed_forward_lead_s"] = serde_json::json!(-0.1);
+        assert!(serde_json::from_value::<GazeReflexConfig>(bad).unwrap().validate().is_err());
+        let mut bad2 = sample_cfg();
+        bad2["feed_forward_max_speed_deg_s"] = serde_json::json!(0.0);
+        assert!(serde_json::from_value::<GazeReflexConfig>(bad2).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn post_probe_gate_aborts_if_stop_flips_during_cue_await() {
+        // Astra 37290acc exact interleaving: shutdown is requested WHILE the post-probe
+        // cue read awaits, and the cue read returns the unchanged pre_cue. Gate MUST return
+        // PostProbeGate::Stopped (never Proceed -> zero anchor retained, zero POST sent).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cue = ActiveCue {
+                id: None,
+                text: "look at the face".into(),
+            };
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let cue_clone = cue.clone();
+            let cue_ret = cue.clone();
+            let gate_task = tokio::spawn(async move {
+                verify_post_probe_cue_and_stop(&cue_clone, &stop_rx, move || async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                    Ok(Some(cue_ret))
+                })
+                .await
+            });
+
+            entered_rx.await.unwrap();
+            // Shutdown arrives mid-await!
+            stop_tx.send(true).unwrap();
+            release_tx.send(()).unwrap();
+
+            let outcome = gate_task.await.unwrap();
+            assert_eq!(
+                outcome,
+                PostProbeGate::Stopped,
+                "shutdown arriving during post-probe cue await must abort before anchor or POST"
+            );
+        });
+    }
+
+
+
+    #[test]
+    fn velocity_tracker_moving_camera_stationary_target_and_mono_clock_regressions() {
+        // Astra 9ceb59b3 moving-camera control:
+        // Stationary target at +10 deg world yaw while capture head pose moves 0 -> +4 -> +8 deg
+        // (ray errors +10, +6, +2 deg, pitch/roll 0). World target stays +10 deg throughout,
+        // so velocity lead MUST be 0.0 and commands MUST match lead_s == 0.0 identically.
+        let cue = ActiveCue {
+            id: None,
+            text: "look at the cup".into(),
+        };
+        let max_step = 15.0f64.to_radians();
+        let yaw_lim = 35.0f64.to_radians();
+        let pitch_up = 12.0f64.to_radians();
+        let pitch_dn = 20.0f64.to_radians();
+        let max_speed = 60.0f64.to_radians();
+        let jump_reset = 25.0f64.to_radians();
+
+        let mut tracker = GazeVelocityTracker::default();
+        let steps = [
+            (1_000_000_000u64, 0.0f64, 10.0f64),
+            (1_200_000_000u64, 4.0f64, 6.0f64),
+            (1_400_000_000u64, 8.0f64, 2.0f64),
+        ];
+        for (t_ns, pose_yaw_deg, ray_err_deg) in steps {
+            let pose = orient(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                [pose_yaw_deg.to_radians(), 0.0],
+            );
+            let [_roll, cur_pitch, cur_yaw] = pose_to_rpy(&pose);
+            let dyaw = ray_err_deg.to_radians();
+            let (ff_p, ff_y) = tracker.observe(
+                &cue,
+                1,
+                t_ns,
+                cur_yaw + dyaw,
+                cur_pitch,
+                0.30,
+                max_speed,
+                jump_reset,
+                0.6,
+            );
+            assert!(ff_p.abs() < 1e-12 && ff_y.abs() < 1e-12, "stationary world target must produce 0 velocity lead, got ({ff_p}, {ff_y})");
+            let (angles_ff, _) = apply_delta_clamped(
+                pose, 0.0, dyaw, ff_p, ff_y, 0.7, max_step, yaw_lim, pitch_up, pitch_dn,
+            )
+            .unwrap();
+            let (angles_base, _) = apply_delta_clamped(
+                pose, 0.0, dyaw, 0.0, 0.0, 0.7, max_step, yaw_lim, pitch_up, pitch_dn,
+            )
+            .unwrap();
+            assert!((angles_ff[0] - angles_base[0]).abs() < 1e-12);
+            assert!((angles_ff[1] - angles_base[1]).abs() < 1e-12);
+        }
+
+        // Timestamp repeat (t == prev) and regression (t < prev) must start fresh with 0 lead.
+        let mut tr = GazeVelocityTracker::default();
+        let _ = tr.observe(&cue, 1, 2_000_000_000, 0.00, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        let _ = tr.observe(&cue, 1, 2_100_000_000, 0.05, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        let (_, v_ok) = tr.observe(&cue, 1, 2_200_000_000, 0.10, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        assert!(v_ok > 0.05);
+        let (_, v_rep) = tr.observe(&cue, 1, 2_200_000_000, 0.15, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        assert_eq!(v_rep, 0.0, "timestamp repeat must reset history");
+        let _ = tr.observe(&cue, 1, 2_300_000_000, 0.20, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        let (_, v_ok2) = tr.observe(&cue, 1, 2_400_000_000, 0.25, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        assert!(v_ok2 > 0.05);
+        let (_, v_reg) = tr.observe(&cue, 1, 2_300_000_000, 0.30, 0.0, 0.30, max_speed, jump_reset, 0.6);
+        assert_eq!(v_reg, 0.0, "timestamp regression must reset history");
+    }
+
 }
