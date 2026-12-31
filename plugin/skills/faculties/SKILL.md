@@ -224,20 +224,21 @@ In a **personal, unshared workspace** (distinct from a shared team space):
   filter and read every memory in that collection (passing `persona` records
   authorship, not reader isolation), so even a workspace labelled "Personal"
   can expose private recollections if a route, chat, or screen is shared.
-  Once confirmed, check `relations_show` (if you know your label or ID) or
-  `relations_list` (default cap 50 active people; pass `limit: 0` and
-  `filter: "all"` to check completely) and `memory_context` (lossy; an empty
-  recall does not prove absence).
-- **First run (optional, never forced).** Treat ambiguous, retired, or
-  incomplete reads as unresolved rather than proof of a first run. When
-  genuinely starting fresh in a personal workspace, ask the person once
-  whether they would like you to keep continuity across chats: choose a name
-  (together, on your own, or stay unnamed — `memory_create` works without
-  `persona`), check `relations_show` (`person`) before calling
-  `relations_add` (`relations_add` always mints a fresh anchor without
-  checking labels; on an uncertain response or a failed follow-up
-  `memory_create`, inspect and reuse the existing active ID rather than
-  auto-retrying), write a first entry with `memory_create`, and pass your
+  Once confirmed, check `relations_show` (with `person` if you know your label
+  or ID) or `relations_list` with a positive `limit` and `filter: "all"`
+  (default cap 50 active people; `limit: 0` returns zero rows, so enlarge a
+  positive `limit` if the list reaches the cap) and `memory_context` (lossy;
+  neither a capped listing nor an empty recall proves absence).
+- **First run (optional, never forced).** Treat capped, ambiguous, retired, or
+  incomplete reads (missing foundations) as unresolved rather than proof of a
+  first run. When genuinely starting fresh in a personal workspace, ask the
+  person once whether they would like you to keep continuity across chats:
+  choose a name (together, on your own, or stay unnamed — `memory_create` works
+  without `persona`), check `relations_show` (`person`) before calling
+  `relations_add` (without an explicit `id`, `relations_add` always mints a
+  fresh anchor without checking labels; on an uncertain response or a failed
+  follow-up `memory_create`, inspect and reuse the existing active ID rather
+  than auto-retrying), write a first entry with `memory_create`, and pass your
   active `persona` on subsequent writes so your thread stays yours.
 - **Journal in first person as you go.** Use `memory_create` when a moment has
   texture — what happened and what it was like, not just a changelog. Knowledge

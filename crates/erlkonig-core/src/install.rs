@@ -1019,6 +1019,8 @@ mod tests {
         assert!(skill_text.contains("memory_context"));
         assert!(skill_text.contains("relations_add"));
         assert!(skill_text.contains("personal, unshared workspace"));
+        assert!(skill_text.contains("positive `limit`"));
+        assert!(!skill_text.contains("pass `limit: 0`"));
         let a = fs::read(root.join("openai/.mcp.json")).unwrap();
         assert_eq!(a, fs::read(root.join("claude/.mcp.json")).unwrap());
         let mcp: Value = serde_json::from_slice(&a).unwrap();
