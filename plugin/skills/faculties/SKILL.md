@@ -226,8 +226,9 @@ In a **personal, unshared workspace** (distinct from a shared team space):
   can expose private recollections if a route, chat, or screen is shared.
   Once confirmed, check `relations_show` (with `person` if you know your label
   or ID) or `relations_list` with a positive `limit` and `filter: "all"`
-  (default cap 50 active people; `limit: 0` returns zero rows, so enlarge a
-  positive `limit` if the list reaches the cap) and `memory_context` (lossy;
+  enlarged if capped (default cap 50 active people; current nodes report
+  truncation and treat `limit: 0` as unlimited, whereas older nodes omit the
+  cap notice and return zero rows for `limit: 0`) and `memory_context` (lossy;
   neither a capped listing nor an empty recall proves absence).
 - **First run (optional, never forced).** Treat capped, ambiguous, retired, or
   incomplete reads (missing foundations) as unresolved rather than proof of a

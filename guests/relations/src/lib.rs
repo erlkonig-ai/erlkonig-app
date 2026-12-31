@@ -2246,8 +2246,10 @@ fn list_entries(host: &Host, kind: EntryKind, default_limit: usize) -> Result<St
         ));
     }
     rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let total = rows.len();
+    let take_count = if limit == 0 { total } else { limit.min(total) };
     let mut output = String::new();
-    if rows.is_empty() {
+    if total == 0 {
         match kind {
             EntryKind::Person => {
                 let _ = writeln!(output, "No people.");
@@ -2257,8 +2259,18 @@ fn list_entries(host: &Host, kind: EntryKind, default_limit: usize) -> Result<St
             }
         }
     }
-    for (_, person, label, marker, lifecycle) in rows.into_iter().take(limit) {
+    for (_, person, label, marker, lifecycle) in rows.into_iter().take(take_count) {
         let _ = writeln!(output, "[{}] {label}{marker}{lifecycle}", fmt_id(person));
+    }
+    if take_count < total {
+        let noun = match kind {
+            EntryKind::Person => "people",
+            EntryKind::Organisation => "organisations",
+        };
+        let _ = writeln!(
+            output,
+            "(showing {take_count} of {total} matching {noun}; pass limit=0 for all)"
+        );
     }
     Ok(output)
 }
