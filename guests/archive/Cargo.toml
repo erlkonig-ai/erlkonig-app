@@ -38,7 +38,7 @@ source_path = "src/schemas/archive_v3.rs"
 [[package.metadata.erlkonig.tools]]
 name = "archive_list"
 description = "List selected recent source projection summaries from one frozen Archive view, or with library the files a source's library holds, by conversation and then time. Snippets of content a recorded safety-classifier stop followed are withheld as in archive_show; reader_provider declares the reading model's provider (anthropic, google or openai; advisory)."
-input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":50},\"library\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
+input_schema = "{\"type\":\"object\",\"properties\":{\"reader_provider\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":0,\"default\":50,\"description\":\"Maximum entries to show (default 50; 0 means unlimited).\"},\"library\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
 entry_symbol = "erlkonig_archive_list"
 required_roles = ["archive"]
 

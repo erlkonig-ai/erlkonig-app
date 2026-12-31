@@ -2245,10 +2245,12 @@ fn projection_time<P: TriblePattern>(facts: &P, projection: Id) -> Option<i128> 
     })
 }
 
-fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> Vec<Id> {
-    if limit == 0 {
-        return Vec::new();
-    }
+fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> (Vec<Id>, bool) {
+    let target = if limit == 0 {
+        usize::MAX
+    } else {
+        limit.saturating_add(1)
+    };
     let mut receipts = facts
         .iter_attribute_value_entities_rev(archive_schema::source_projection::source_timestamp.id())
         .peekable();
@@ -2261,7 +2263,7 @@ fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> Vec<Id> {
         }]))
     };
     let mut listed = Vec::new();
-    while listed.len() < limit {
+    while listed.len() < target {
         let Some(raw) = [receipts.peek(), blocks.peek()]
             .into_iter()
             .flatten()
@@ -2298,10 +2300,19 @@ fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> Vec<Id> {
                 .filter(|projection| {
                     is_projection(*projection) && projection_time(facts, *projection) == Some(lower)
                 })
-                .take(limit - listed.len()),
+                .take(target - listed.len()),
         );
     }
-    if listed.len() < limit {
+    let mut truncated = limit > 0 && listed.len() > limit;
+    if limit > 0 && listed.len() == limit {
+        truncated = find!(
+            projection: Id,
+            pattern!(facts, [{
+                ?projection @ metadata::tag: &archive_schema::source_projection::KIND
+            }])
+        )
+        .any(|projection| projection_time(facts, projection).is_none());
+    } else if listed.len() < target {
         let mut untimed: Vec<Id> = find!(
             projection: Id,
             pattern!(facts, [{
@@ -2312,9 +2323,13 @@ fn newest_projections(facts: &HostFacts<'_>, limit: usize) -> Vec<Id> {
         .collect();
         untimed.sort_unstable_by(|left, right| right.cmp(left));
         untimed.dedup();
-        listed.extend(untimed.into_iter().take(limit - listed.len()));
+        listed.extend(untimed.into_iter().take(target - listed.len()));
+        truncated = limit > 0 && listed.len() > limit;
     }
-    listed
+    if truncated {
+        listed.truncate(limit);
+    }
+    (listed, truncated)
 }
 
 fn block_snippet<P: TriblePattern>(
@@ -2433,8 +2448,13 @@ fn run_list_library(
     }
     files.sort();
     let total = files.len();
+    let take_count = if limit == 0 {
+        total
+    } else {
+        limit.min(total)
+    };
     let mut out = String::new();
-    for (conversation, time, file) in files.into_iter().take(limit) {
+    for (conversation, time, file) in files.into_iter().take(take_count) {
         writeln!(
             out,
             "{file:X} {} {} {} {}",
@@ -2449,8 +2469,12 @@ fn run_list_library(
         )
         .unwrap();
     }
-    if total > limit {
-        writeln!(out, "{limit} of {total} library files").unwrap();
+    if take_count < total {
+        writeln!(
+            out,
+            "(showing {take_count} of {total} library files; pass a larger limit or limit=0 for all)"
+        )
+        .unwrap();
     }
     Ok(out)
 }
@@ -2474,11 +2498,20 @@ fn archive_list(host: &Host) -> Result<String, String> {
         provider: reader_provider.as_deref(),
     };
     let mut out = String::new();
-    for projection in newest_projections(&facts, limit) {
+    let (projections, truncated) = newest_projections(&facts, limit);
+    let shown = projections.len();
+    for projection in projections {
         writeln!(
             out,
             "{}",
             render_projection_summary(&facts, &texts, projection, reading)?
+        )
+        .unwrap();
+    }
+    if truncated {
+        writeln!(
+            out,
+            "(showing newest {shown} archive projection(s); more exist — pass a larger limit or limit=0 for all)"
         )
         .unwrap();
     }

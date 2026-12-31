@@ -769,16 +769,10 @@ fn tool_list(host: &Host) -> Result<String, String> {
     let texts = host.texts();
 
     let mut entries: Vec<(String, String, String, Vec<String>)> = Vec::new();
-    for (eid, h) in find!(
+    'files: for (eid, h) in find!(
         (eid: Id, h: FileHandle),
         pattern!(&space, [{ ?eid @ metadata::tag: &KIND_FILE, file::content: ?h }])
     ) {
-        // Match cmd_list: stop before fetching the next file's blobs, keeping
-        // all name and media-type alternatives for the last selected file.
-        if limit > 0 && entries.len() >= limit {
-            truncated = true;
-            break;
-        }
         // Filter by content handle across the file, ancestor directories, and
         // enclosing imports, so a file the filter drops costs no blob fetch.
         let bearers = tag_bearers_of(&space, eid);
@@ -788,6 +782,16 @@ fn tool_list(host: &Host) -> Result<String, String> {
                 .any(|&bearer| exists!(pattern!(&space, [{ bearer @ file::tag: ft.as_str() }])))
         }) {
             continue;
+        }
+        // Once at the row cap with no non-empty MIME filter, every tag-matching
+        // file yields at least one row (`or_absent` supplies "?"), so confirm
+        // truncation without reading its media-type, name, or tag blobs.
+        if limit > 0
+            && entries.len() >= limit
+            && filter_mime.as_deref().is_none_or(str::is_empty)
+        {
+            truncated = true;
+            break;
         }
         let mimes: Vec<String> = or_absent(media_types_of(&space, &texts, eid)?, "?")
             .into_iter()
@@ -800,12 +804,20 @@ fn tool_list(host: &Host) -> Result<String, String> {
         if mimes.is_empty() {
             continue;
         }
+        if limit > 0 && entries.len() >= limit {
+            truncated = true;
+            break;
+        }
         let names = or_absent(names_of(&space, &texts, eid)?, "?");
         let tags = tags_of_bearers(&space, &texts, &bearers, &filter_tags);
 
         let hash = content_hash_hex(h);
         for mime in &mimes {
             for name in &names {
+                if limit > 0 && entries.len() >= limit {
+                    truncated = true;
+                    break 'files;
+                }
                 entries.push((hash.clone(), name.clone(), mime.clone(), tags.clone()));
             }
         }

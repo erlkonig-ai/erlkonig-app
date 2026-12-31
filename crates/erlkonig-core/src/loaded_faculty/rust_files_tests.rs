@@ -334,6 +334,76 @@ fn files_list_limits_before_sorting_like_native() {
 }
 
 #[test]
+fn files_list_filtered_exact_fit_and_multi_reading_match_hosted() {
+    use faculties::schemas::files::KIND_MEDIA_TYPE;
+    let fx = FilesFixture::new();
+    let mut frag = Fragment::empty();
+    let mt_png = entity! {
+        metadata::tag: &KIND_MEDIA_TYPE,
+        metadata::name: "image/png",
+    };
+    let mt_png_id = mt_png.root().unwrap();
+    frag += mt_png;
+    let mt_txt = entity! {
+        metadata::tag: &KIND_MEDIA_TYPE,
+        metadata::name: "text/plain",
+    };
+    let mt_txt_id = mt_txt.root().unwrap();
+    frag += mt_txt;
+
+    for i in 0..8u8 {
+        let content: Inline<Handle<RawBytes>> = frag.put(vec![i, i.wrapping_add(1)]);
+        let name: Inline<Handle<UTF8String>> = frag.put(format!("f{i}.bin"));
+        let is_wanted = i == 0 || i == 3;
+        let mt = if is_wanted { &mt_png_id } else { &mt_txt_id };
+        let tag = if is_wanted { "wanted" } else { "other" };
+        frag += entity! {
+            metadata::tag: &KIND_FILE,
+            file_attrs::content: content,
+            file_attrs::name: name,
+            file_attrs::media_type: mt,
+            file_attrs::tag: tag,
+        };
+    }
+    let multi_content: Inline<Handle<RawBytes>> = frag.put(b"multi-name".to_vec());
+    let name_a: Inline<Handle<UTF8String>> = frag.put("alpha.csv");
+    let name_b: Inline<Handle<UTF8String>> = frag.put("beta.csv");
+    frag += entity! {
+        metadata::tag: &KIND_FILE,
+        file_attrs::content: multi_content,
+        file_attrs::name: name_a,
+        file_attrs::name: name_b,
+        file_attrs::media_type: &mt_txt_id,
+        file_attrs::tag: "multi",
+    };
+    fx.commit_files(frag);
+
+    for (args, expected_rows, expect_trunc) in [
+        (json!({"tags": ["wanted"], "limit": 2}), 2, false),
+        (json!({"mime": "image/", "limit": 2}), 2, false),
+        (json!({"mime": "image/", "limit": 1}), 1, true),
+        (json!({"mime": "", "limit": 2}), 2, true),
+        (json!({"tags": ["multi"], "limit": 1}), 1, true),
+        (json!({"tags": ["multi"], "limit": 2}), 2, false),
+        (json!({"tags": ["multi"], "limit": 0}), 2, false),
+    ] {
+        let res = fx.assert_parity(SYM_LIST, "files_list", false, &args);
+        let rows = res
+            .text
+            .lines()
+            .filter(|l| !l.starts_with("(showing first "))
+            .count();
+        assert_eq!(rows, expected_rows, "args={args}: {}", res.text);
+        assert_eq!(
+            res.text.contains("more exist"),
+            expect_trunc,
+            "args={args}: {}",
+            res.text
+        );
+    }
+}
+
+#[test]
 fn files_guest_all_8_tools_match_hosted_byte_for_byte() {
     let fx = FilesFixture::new();
 

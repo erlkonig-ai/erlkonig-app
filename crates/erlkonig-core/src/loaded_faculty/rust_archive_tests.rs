@@ -1035,23 +1035,42 @@ fn archive_list_matches_hosted_across_pagination_ties_withholding_and_library() 
 
     fx.commit(frag);
 
-    // 1. Default limit (50), zero limit, small limit, and multi-page limit (80 > 64 + untimed).
+    // 1. Default limit (50), zero limit (unlimited), small limit, exact timed count (73 + 2 untimed),
+    //    exact total (75), and multi-page limit (80 > 75).
     for args in [
         json!({}),
         json!({"limit": 0}),
         json!({"limit": 5}),
         json!({"limit": 64}),
+        json!({"limit": 73}),
+        json!({"limit": 75}),
         json!({"limit": 80}),
     ] {
         fx.assert_parity("archive_list", SYM_LIST, &args);
-        if args == json!({"limit": 80}) {
-            let rendered = fx.call_guest(SYM_LIST, &args).unwrap();
-            assert_eq!(rendered.text.lines().count(), 75, "72 timed + 1 withheld + 2 untimed");
-            assert!(rendered.text.contains("..."), "long snippet should truncate at 120 chars");
-            assert!(rendered.text.contains("untimed-a"));
-            assert!(rendered.text.contains("untimed-b"));
-        }
     }
+    let rendered_default = fx.call_guest(SYM_LIST, &json!({})).unwrap();
+    assert!(
+        rendered_default.text.contains("(showing newest 50 archive projection(s); more exist"),
+        "{}",
+        rendered_default.text
+    );
+    let rendered_timed_only = fx.call_guest(SYM_LIST, &json!({"limit": 73})).unwrap();
+    assert!(
+        rendered_timed_only.text.contains("(showing newest 73 archive projection(s); more exist"),
+        "73 timed + 2 untimed at limit=73 must warn without rendering untimed: {}",
+        rendered_timed_only.text
+    );
+    assert!(!rendered_timed_only.text.contains("untimed-a"));
+    let rendered_exact = fx.call_guest(SYM_LIST, &json!({"limit": 75})).unwrap();
+    assert!(!rendered_exact.text.contains("(showing newest "), "{}", rendered_exact.text);
+    assert_eq!(rendered_exact.text.lines().count(), 75, "72 timed + 1 withheld + 2 untimed");
+    let rendered_zero = fx.call_guest(SYM_LIST, &json!({"limit": 0})).unwrap();
+    assert_eq!(rendered_zero.text, rendered_exact.text, "limit=0 must return all 75 projections");
+    let rendered = fx.call_guest(SYM_LIST, &json!({"limit": 80})).unwrap();
+    assert_eq!(rendered.text, rendered_exact.text);
+    assert!(rendered.text.contains("..."), "long snippet should truncate at 120 chars");
+    assert!(rendered.text.contains("untimed-a"));
+    assert!(rendered.text.contains("untimed-b"));
 
     // 2. Safety-classifier withholding across reader_provider variants.
     let args_def = json!({"limit": 3});
@@ -1083,7 +1102,13 @@ fn archive_list_matches_hosted_across_pagination_ties_withholding_and_library() 
     assert!(!lib_all.text.contains("of 4 library files"));
     assert_eq!(lib_all.text.lines().count(), 4);
 
-    fx.assert_parity("archive_list", SYM_LIST, &json!({"library": true, "limit": 0}));
+    let args_lib0 = json!({"library": true, "limit": 0});
+    fx.assert_parity("archive_list", SYM_LIST, &args_lib0);
+    let lib_zero = fx.call_guest(SYM_LIST, &args_lib0).unwrap();
+    assert_eq!(
+        lib_zero.text, lib_all.text,
+        "library limit=0 must return all 4 library files with no truncation footer"
+    );
 
     // 4. Invalid arguments refused on both hosted and guest.
     for bad in [json!({"limit": -1}), json!({"bogus": true})] {
