@@ -77,7 +77,8 @@ impl OrganIntake {
     /// `pcm` is 24 kHz mono in chunks of any length; the speech ends when its
     /// sender is dropped, and the body answers once it drained (`played`), or
     /// at once when it cannot play (`busy` unless `preempt`, `refused`).
-    /// Dropping the returned future cuts the speech (barge-in).
+    /// Dropping the returned future cuts the speech (barge-in): before its END
+    /// by resetting the stream, after it by stopping the receipt.
     pub async fn speak(
         &self,
         body: Option<EndpointId>,
@@ -339,7 +340,9 @@ async fn speak_over(
         stream.write_all(&spool.take()).await?;
         stream.finish()?;
         // Finished: from here the stream must not be reset, or the body loses
-        // the end of the speech it has not read yet.
+        // the end of the speech it has not read yet. A speech dropped after
+        // this still cuts: its receipt reader goes with it, and the body
+        // takes a stopped receipt as the owner gone (soma organ.rs).
         send.0.take();
         anyhow::Ok(())
     };
@@ -813,6 +816,36 @@ mod tests {
         let ended = listening.await.unwrap();
         assert!(ended.contains("reset"), "{ended}");
         drop(pcm);
+
+        // After its END: the body has all of the speech and is still
+        // playing it when the owner drops it, and the receipt the body would
+        // send is stopped, which the body takes as a cut (Astra, 82065a08
+        // note 9d718639).
+        let (all_read, got_all) = tokio::sync::oneshot::channel();
+        let draining = {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                recv.read_to_end(1 << 20).await.unwrap();
+                let _ = all_read.send(());
+                tokio::time::timeout(std::time::Duration::from_secs(10), send.stopped())
+                    .await
+                    .expect("the owner stopped the receipt")
+                    .map(|code| code.map(u64::from))
+                    .map_err(|error| error.to_string())
+            })
+        };
+        let (pcm, speech) = tokio::sync::mpsc::channel(4);
+        let speaking = {
+            let intake = intake.clone();
+            tokio::spawn(async move { intake.speak(None, "owner-voice", false, speech).await })
+        };
+        pcm.send(vec![3; 480]).await.unwrap();
+        drop(pcm);
+        got_all.await.unwrap();
+        speaking.abort();
+        assert_eq!(draining.await.unwrap(), Ok(Some(0)));
+
         connection.close(0u32.into(), b"done");
         body.close().await;
         owner.close().await;
