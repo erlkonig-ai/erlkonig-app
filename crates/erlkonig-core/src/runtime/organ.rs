@@ -18,6 +18,14 @@
 //! session with the same ordering rule. Its latest complete capture is shared
 //! by local readers, including readers joining after publication.
 //!
+//! Each body also has an independent power session
+//! ([`soma_client::power`]) under the same rule. The owner keeps the latest
+//! sample with its own monotonic receipt time and takes a record only for a
+//! newer sample, so a replay after a reconnect, a duplicate, or a stream the
+//! replacement already cancelled never makes an old observation current again
+//! ([`OrganIntake::powers`]: `Unknown` before any record, then `Current` or
+//! `Stale` by the sample's age at send plus the time since receipt).
+//!
 //! The same connection carries the owner's voice the other way
 //! ([`OrganIntake::speak`]): a bidirectional stream with the hello
 //! `speak-live <label>` (and ` preempt` to cut what the body is playing), a
@@ -31,6 +39,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use faculties::hear::room::live::{MicRecord, MicSession};
@@ -38,6 +47,7 @@ use framed_stream::{EndStatus, Frame, FramedReader, FramedWriter, UNIT_SAMPLES};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh_base::EndpointId;
 use soma_client::camera::{self, CameraRecord};
+use soma_client::power::{self, PowerState, Received};
 pub use soma_client::speaker::SpeakReceipt;
 use tokio::sync::watch;
 use triblespace_net::peer::ServedProtocol;
@@ -64,21 +74,38 @@ fn claim(slot: &Session, order: u64, cancel: watch::Sender<bool>) -> bool {
     true
 }
 
-struct Eye {
+/// One sense of one body: its current session and its latest value, which
+/// outlives the session that published it.
+struct Slot<T> {
     current: Session,
-    latest: watch::Sender<Option<Arc<CameraRecord>>>,
+    latest: watch::Sender<Option<T>>,
 }
 
-impl Eye {
-    fn publish(&self, order: u64, frame: CameraRecord) -> Result<()> {
-        // Cancellation stops the network pump, but its queued bytes can still
-        // arrive here. Serialize publication with replacement, even across epochs.
+impl<T> Slot<T> {
+    fn new() -> Self {
+        Self {
+            current: Mutex::default(),
+            latest: watch::Sender::new(None),
+        }
+    }
+
+    /// `update` the latest value for the session numbered `order`.
+    /// Cancellation stops the network pump, but its queued bytes can still
+    /// arrive here. Serialize publication with replacement, even across epochs.
+    fn publish(&self, order: u64, update: impl FnOnce(&mut Option<T>) -> bool) -> Result<()> {
         let current = self.current.lock().unwrap();
         ensure!(
             current.as_ref().is_some_and(|(n, _)| *n == order),
-            "camera session replaced"
+            "session replaced"
         );
-        self.latest.send_if_modified(|slot| {
+        self.latest.send_if_modified(update);
+        Ok(())
+    }
+}
+
+impl Slot<Arc<CameraRecord>> {
+    fn frame(&self, order: u64, frame: CameraRecord) -> Result<()> {
+        self.publish(order, |slot| {
             if let Some(last) = slot {
                 if last.header.epoch == frame.header.epoch && last.header.seq >= frame.header.seq {
                     return false;
@@ -86,9 +113,14 @@ impl Eye {
             }
             *slot = Some(Arc::new(frame));
             true
-        });
-        Ok(())
+        })
     }
+}
+
+/// What one configured sender may push.
+struct Senses {
+    eye: Slot<Arc<CameraRecord>>,
+    power: Slot<Received>,
 }
 
 fn camera_record(mut payload: &[u8]) -> Result<CameraRecord> {
@@ -102,7 +134,7 @@ fn camera_record(mut payload: &[u8]) -> Result<CameraRecord> {
 /// Who may push senses into this owner, and where microphone sessions go.
 #[derive(Clone)]
 pub struct OrganIntake {
-    eyes: Arc<HashMap<EndpointId, Eye>>,
+    senders: Arc<HashMap<EndpointId, Senses>>,
     mic: Option<(EndpointId, mpsc::Sender<MicSession>)>,
     /// The order the next accepted stream gets, across reconnects.
     next_order: Arc<AtomicU64>,
@@ -117,22 +149,22 @@ impl OrganIntake {
         senders: Vec<EndpointId>,
         mic: Option<(EndpointId, mpsc::Sender<MicSession>)>,
     ) -> Result<Self> {
-        let eyes: HashMap<_, _> = senders
+        let senders: HashMap<_, _> = senders
             .into_iter()
             .chain(mic.as_ref().map(|(peer, _)| *peer))
             .map(|peer| {
                 (
                     peer,
-                    Eye {
-                        current: Mutex::default(),
-                        latest: watch::Sender::new(None),
+                    Senses {
+                        eye: Slot::new(),
+                        power: Slot::new(),
                     },
                 )
             })
             .collect();
-        ensure!(!eyes.is_empty(), "an organ needs at least one sender");
+        ensure!(!senders.is_empty(), "an organ needs at least one sender");
         Ok(Self {
-            eyes: Arc::new(eyes),
+            senders: Arc::new(senders),
             mic,
             next_order: Arc::default(),
             current_mic: Arc::default(),
@@ -191,13 +223,91 @@ impl OrganIntake {
         claim(&self.current_mic, order, cancel)
     }
 
-    fn claim_eye(&self, peer: EndpointId, order: u64, cancel: watch::Sender<bool>) -> Result<&Eye> {
-        let eye = self.eyes.get(&peer).context("unconfigured camera sender")?;
+    fn claim_eye(
+        &self,
+        peer: EndpointId,
+        order: u64,
+        cancel: watch::Sender<bool>,
+    ) -> Result<&Slot<Arc<CameraRecord>>> {
+        let eye = &self
+            .senders
+            .get(&peer)
+            .context("unconfigured camera sender")?
+            .eye;
         ensure!(
             claim(&eye.current, order, cancel),
             "camera session {order} is older than the current one"
         );
         Ok(eye)
+    }
+
+    fn claim_power(
+        &self,
+        peer: EndpointId,
+        order: u64,
+        cancel: watch::Sender<bool>,
+    ) -> Result<&Slot<Received>> {
+        let power = &self
+            .senders
+            .get(&peer)
+            .context("unconfigured power sender")?
+            .power;
+        ensure!(
+            claim(&power.current, order, cancel),
+            "power session {order} is older than the current one"
+        );
+        Ok(power)
+    }
+
+    /// Every configured sender's power at `now`: `Unknown` until a record
+    /// arrives, then `Current` or `Stale` by its age. Only a current record
+    /// can say the body is fine ([`PowerState::wants_power`]).
+    pub fn powers(&self, now: Instant) -> Vec<(EndpointId, PowerState)> {
+        let mut all: Vec<_> = self
+            .senders
+            .iter()
+            .map(|(sender, senses)| {
+                (
+                    *sender,
+                    PowerState::of(senses.power.latest.borrow().as_ref(), now),
+                )
+            })
+            .collect();
+        all.sort_by_key(|(sender, _)| *sender);
+        all
+    }
+
+    /// Every configured sender's power at `now`, for inspection: `state` is
+    /// `unknown`, `current` or `stale`, and the facts are those of the latest
+    /// record (absent while unknown). `body_uptime_secs` is the body's clock
+    /// at the sample; a small one after a silence means it restarted.
+    pub fn power_report(&self, now: Instant) -> Vec<serde_json::Value> {
+        self.powers(now)
+            .into_iter()
+            .map(|(sender, state)| {
+                let wants = state.wants_power();
+                match state {
+                    PowerState::Unknown => serde_json::json!({
+                        "sender": sender.to_string(), "state": "unknown", "wants_power": wants,
+                    }),
+                    PowerState::Current { record, age } | PowerState::Stale { record, age } => {
+                        let label = if matches!(state, PowerState::Current { .. }) {
+                            "current"
+                        } else {
+                            "stale"
+                        };
+                        serde_json::json!({
+                            "sender": sender.to_string(), "state": label, "wants_power": wants,
+                            "age_secs": age.as_secs_f64(),
+                            "undervoltage_now": record.undervoltage_now,
+                            "undervoltage_since_boot": record.undervoltage_since_boot,
+                            "battery": record.battery, "charging": record.charging,
+                            "body_uptime_secs": record.sampled_ns / 1_000_000_000,
+                        })
+                    }
+                }
+            })
+            .collect()
     }
 
     /// The latest capture stays available across stream ends, like an unread
@@ -208,9 +318,10 @@ impl OrganIntake {
         sender: EndpointId,
     ) -> Result<watch::Receiver<Option<Arc<CameraRecord>>>> {
         Ok(self
-            .eyes
+            .senders
             .get(&sender)
             .context("unconfigured camera sender")?
+            .eye
             .latest
             .subscribe())
     }
@@ -255,7 +366,7 @@ pub fn parse_sender(text: &str) -> Result<EndpointId> {
 
 async fn serve(connection: Connection, intake: OrganIntake) {
     let peer = connection.remote_id();
-    if !intake.eyes.contains_key(&peer) {
+    if !intake.senders.contains_key(&peer) {
         eprintln!("organ: {peer}: refused a sender that is not configured");
         connection.close(1u32.into(), b"not a configured sender");
         return;
@@ -345,9 +456,37 @@ fn read_session(
                         record.extent == 1 && record.content_type() == camera::CONTENT_TYPE,
                         "expected one Soma camera frame"
                     );
-                    eye.publish(order, camera_record(&record.payload)?)?;
+                    eye.frame(order, camera_record(&record.payload)?)?;
                 }
                 Frame::End(status) => return Ok(format!("{label}: camera {status:?}")),
+                _ => {}
+            }
+        }
+    }
+    if content_type == power::CONTENT_TYPE {
+        ensure!(
+            frames.unit() == power::UNIT,
+            "power unit must be {}",
+            power::UNIT
+        );
+        let slot = intake.claim_power(peer, order, cancel)?;
+        let mut count = 0u64;
+        loop {
+            match frames.next_frame()? {
+                Frame::Record(record) => {
+                    ensure!(
+                        record.extent == 1 && record.content_type() == power::CONTENT_TYPE,
+                        "expected one Soma power record"
+                    );
+                    let sample = power::decode(&record.payload)?;
+                    slot.publish(order, |latest| {
+                        Received::accept(latest, sample, Instant::now())
+                    })?;
+                    count += 1;
+                }
+                Frame::End(status) => {
+                    return Ok(format!("{label}: {count} power records, {status:?}"));
+                }
                 _ => {}
             }
         }
@@ -791,7 +930,7 @@ mod tests {
         let (mic, sessions) = mpsc::channel();
         let intake =
             OrganIntake::new(vec![peer(5), peer(6), peer(6)], Some((peer(5), mic))).unwrap();
-        assert_eq!(intake.eyes.len(), 2);
+        assert_eq!(intake.senders.len(), 2);
         let mut a = intake.camera_watch(peer(5)).unwrap();
         let b = intake.camera_watch(peer(6)).unwrap();
         assert!(intake.camera_watch(peer(7)).is_err());
@@ -801,8 +940,7 @@ mod tests {
         };
         let (old, cancelled) = watch::channel(false);
         let eye = intake.claim_eye(peer(5), 1, old).unwrap();
-        eye.publish(1, camera_record(&jpeg(7, 100)).unwrap())
-            .unwrap();
+        eye.frame(1, camera_record(&jpeg(7, 100)).unwrap()).unwrap();
         push(peer(6), 2, 1, 1).unwrap();
         assert!(!*cancelled.borrow());
         assert_eq!(b.borrow().as_ref().unwrap().header.epoch, 1);
@@ -814,10 +952,7 @@ mod tests {
         assert!(*cancelled.borrow());
         push(peer(5), 6, 8, 1).unwrap();
         assert!(push(peer(5), 5, 7, 101).is_err());
-        assert!(
-            eye.publish(1, camera_record(&jpeg(7, 101)).unwrap())
-                .is_err()
-        );
+        assert!(eye.frame(1, camera_record(&jpeg(7, 101)).unwrap()).is_err());
         assert_eq!(a.borrow().as_ref().unwrap().header.epoch, 8);
         let second = intake.camera_watch(peer(5)).unwrap();
         assert!(Arc::ptr_eq(
@@ -933,6 +1068,256 @@ mod tests {
                 tokio::task::yield_now().await;
             };
             assert_eq!(session.sender, peer(5).to_string());
+            owner.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    fn power_sample(clock: u8, sampled_ns: u64, age_s: u64) -> power::PowerRecord {
+        power::PowerRecord {
+            clock: [clock; 16],
+            sampled_ns,
+            age_ns: age_s * 1_000_000_000,
+            undervoltage_now: power::Flag::No,
+            undervoltage_since_boot: power::Flag::Yes,
+            battery: power::Level::Unknown,
+            charging: power::Flag::Unknown,
+        }
+    }
+
+    fn power_of(intake: &OrganIntake, sender: EndpointId, now: Instant) -> PowerState {
+        intake
+            .powers(now)
+            .into_iter()
+            .find_map(|(known, state)| (known == sender).then_some(state))
+            .expect("a configured sender")
+    }
+
+    fn power_watch(intake: &OrganIntake, sender: EndpointId) -> watch::Receiver<Option<Received>> {
+        intake.senders[&sender].power.latest.subscribe()
+    }
+
+    fn power_bytes(records: &[power::PowerRecord]) -> Vec<u8> {
+        power_stream_of(records.iter().map(|r| power::encode(r).to_vec()))
+    }
+
+    fn power_stream_of(records: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+        let mut out = b"sense-live soma-power\n".to_vec();
+        let mut writer = FramedWriter::open(Vec::new(), power::CONTENT_TYPE, power::UNIT).unwrap();
+        for record in records {
+            writer.record(&record, 1).unwrap();
+        }
+        out.extend(writer.finish(EndStatus::Complete).unwrap());
+        out
+    }
+
+    /// Per sender: Unknown before any record, then Current, then Stale by the
+    /// sender's age at send plus local time since receipt. A later session
+    /// that replays the same sample (with a smaller claimed age) refreshes
+    /// nothing; a newer sample, or a restarted body's first, does.
+    #[test]
+    fn power_is_unknown_then_current_and_a_replay_never_refreshes_it() {
+        use std::time::Duration;
+        let (mic, sessions) = mpsc::channel();
+        let intake = OrganIntake::new(vec![peer(6)], Some((peer(5), mic))).unwrap();
+        let soon = |s| Instant::now() + Duration::from_secs(s);
+        assert_eq!(power_of(&intake, peer(5), soon(0)), PowerState::Unknown);
+        assert!(
+            intake
+                .powers(soon(0))
+                .iter()
+                .all(|(sender, _)| *sender != peer(7))
+        );
+        let camera = intake.camera_watch(peer(5)).unwrap();
+        let mut watch = power_watch(&intake, peer(5));
+
+        read_session(
+            &power_bytes(&[power_sample(1, 100, 9)])[..],
+            peer(5),
+            1,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        assert!(watch.has_changed().unwrap());
+        watch.borrow_and_update();
+        let state = power_of(&intake, peer(5), soon(0));
+        assert!(matches!(state, PowerState::Current { age, .. } if age >= Duration::from_secs(9)));
+        assert_eq!(state.wants_power(), power::Flag::Yes);
+        assert!(matches!(
+            power_of(&intake, peer(5), soon(2)),
+            PowerState::Stale { .. }
+        ));
+        // The other body knows nothing yet.
+        assert_eq!(power_of(&intake, peer(6), soon(0)), PowerState::Unknown);
+
+        // A reconnect replays the same sample, claiming it is fresh.
+        read_session(
+            &power_bytes(&[power_sample(1, 100, 0)])[..],
+            peer(5),
+            2,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        assert!(!watch.has_changed().unwrap());
+        assert!(matches!(
+            power_of(&intake, peer(5), soon(2)),
+            PowerState::Stale { .. }
+        ));
+        // A newer sample, then a restarted body's first, do count.
+        read_session(
+            &power_bytes(&[power_sample(1, 101, 0)])[..],
+            peer(5),
+            3,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        assert!(matches!(
+            power_of(&intake, peer(5), soon(2)),
+            PowerState::Current { .. }
+        ));
+        read_session(
+            &power_bytes(&[power_sample(2, 1, 0)])[..],
+            peer(5),
+            4,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        let PowerState::Current { record, .. } = power_of(&intake, peer(5), soon(0)) else {
+            panic!("expected current");
+        };
+        assert_eq!(record.clock, [2; 16]);
+        let report = intake.power_report(soon(0));
+        assert_eq!(report.len(), 2);
+        let body = report
+            .iter()
+            .find(|r| r["sender"] == peer(5).to_string())
+            .unwrap();
+        assert_eq!(body["state"], "current");
+        assert_eq!(body["wants_power"], "yes");
+        assert_eq!(body["battery"], "unknown");
+        let other = report
+            .iter()
+            .find(|r| r["sender"] == peer(6).to_string())
+            .unwrap();
+        assert_eq!(
+            (&other["state"], &other["wants_power"]),
+            (&"unknown".into(), &"unknown".into())
+        );
+        // Power touches neither the camera nor the microphone.
+        assert!(!camera.has_changed().unwrap());
+        assert!(sessions.try_recv().is_err());
+    }
+
+    /// A cancelled power stream's queued record, and a late hello, are refused
+    /// once a newer power session is current.
+    #[test]
+    fn a_replaced_power_session_cannot_publish() {
+        let intake = OrganIntake::new(vec![peer(5)], None).unwrap();
+        let (old, cancelled) = watch::channel(false);
+        let slot = intake.claim_power(peer(5), 1, old).unwrap();
+        read_session(
+            &power_bytes(&[power_sample(1, 5, 0)])[..],
+            peer(5),
+            3,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        assert!(*cancelled.borrow());
+        assert!(
+            slot.publish(1, |latest| Received::accept(
+                latest,
+                power_sample(1, 9, 0),
+                Instant::now()
+            ))
+            .is_err()
+        );
+        assert!(
+            read_session(
+                &power_bytes(&[power_sample(1, 9, 0)])[..],
+                peer(5),
+                2,
+                &intake,
+                cancel()
+            )
+            .is_err()
+        );
+        let PowerState::Current { record, .. } = power_of(&intake, peer(5), Instant::now()) else {
+            panic!("expected current");
+        };
+        assert_eq!(record.sampled_ns, 5);
+        // A malformed record ends its session loudly and publishes nothing.
+        let mut bad = power::encode(&power_sample(1, 50, 0)).to_vec();
+        bad[40] = 1;
+        let bytes = power_stream_of([bad]);
+        assert!(read_session(&bytes[..], peer(5), 4, &intake, cancel()).is_err());
+        let PowerState::Current { record, .. } = power_of(&intake, peer(5), Instant::now()) else {
+            panic!("expected current");
+        };
+        assert_eq!(record.sampled_ns, 5);
+    }
+
+    /// Inspection reads power through the intake the controller hands over
+    /// after the MCP server started: nothing before, the live state after.
+    #[test]
+    fn inspection_reads_power_through_the_late_intake() {
+        let (services, _retries) = super::super::ServiceControl::new(
+            Arc::new(Mutex::new(crate::status::Status::default())),
+            watch::channel(false).0,
+        );
+        assert!(services.organ_power().is_empty());
+        let intake = OrganIntake::new(vec![peer(5)], None).unwrap();
+        assert!(services.organ.set(intake.clone()).is_ok());
+        assert_eq!(services.organ_power()[0]["state"], "unknown");
+        read_session(
+            &power_bytes(&[power_sample(1, 5, 0)])[..],
+            peer(5),
+            1,
+            &intake,
+            cancel(),
+        )
+        .unwrap();
+        let report = services.organ_power();
+        assert_eq!(report[0]["state"], "current");
+        assert_eq!(report[0]["undervoltage_since_boot"], "yes");
+    }
+
+    /// Over the node's endpoint: a body's power stream reaches its slot, and
+    /// the latest stays readable after the stream ends.
+    #[tokio::test]
+    async fn live_power_reaches_the_owner_and_outlives_its_stream() {
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            let intake = OrganIntake::new(vec![peer(5)], None).unwrap();
+            let owner = bind(9, vec![LIVE_ALPN.to_vec()]).await;
+            let (_body, conn) = dial(&intake, &owner, 5).await;
+            let mut watch = power_watch(&intake, peer(5));
+            let mut stream = conn.open_uni().await.unwrap();
+            stream
+                .write_all(&power_bytes(&[
+                    power_sample(3, 7, 0),
+                    power_sample(3, 8, 0),
+                ]))
+                .await
+                .unwrap();
+            stream.finish().unwrap();
+            while watch
+                .borrow_and_update()
+                .as_ref()
+                .is_none_or(|r| r.record.sampled_ns < 8)
+            {
+                watch.changed().await.unwrap();
+            }
+            stream.stopped().await.unwrap();
+            let PowerState::Current { record, .. } = power_of(&intake, peer(5), Instant::now())
+            else {
+                panic!("expected current");
+            };
+            assert_eq!((record.clock, record.sampled_ns), ([3; 16], 8));
             owner.close().await;
         })
         .await

@@ -142,6 +142,9 @@ pub(crate) struct ServiceControl {
     stop: watch::Sender<bool>,
     retry: mpsc::SyncSender<()>,
     placement_drain: Option<Arc<placement::DrainControl>>,
+    /// The organ intake, once the controller has built it (after the MCP
+    /// server started), so inspection can read bodies' power at read time.
+    organ: Arc<std::sync::OnceLock<organ::OrganIntake>>,
 }
 
 impl ServiceControl {
@@ -156,6 +159,7 @@ impl ServiceControl {
                 stop,
                 retry,
                 placement_drain: None,
+                organ: Arc::default(),
             },
             requests,
         )
@@ -184,6 +188,14 @@ impl ServiceControl {
             Some(drain) => drain.drain_if_provisioned(target, mode),
             None => Ok(None),
         }
+    }
+
+    /// Each configured body's power as known now, for inspection.
+    pub(crate) fn organ_power(&self) -> Vec<serde_json::Value> {
+        self.organ
+            .get()
+            .map(|intake| intake.power_report(std::time::Instant::now()))
+            .unwrap_or_default()
     }
 
     fn placement_control(&self) -> Result<&Arc<placement::DrainControl>> {
@@ -959,6 +971,9 @@ impl Runtime {
         } else {
             None
         };
+        if let Some(intake) = &organ_intake {
+            let _ = app.services.organ.set(intake.clone());
+        }
         if let Some(config) = control.gaze_reflex() {
             let session = match gaze_reflex::prepare_session(&config, &app.node, &app.shared_storage, writer.id()) {
                 Ok(session) => session,
