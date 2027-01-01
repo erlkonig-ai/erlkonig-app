@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -51,10 +52,13 @@ def probe(artifact,target,app,fixture,root):
         arch=target.removesuffix('-unknown-linux-gnu')
         if sys.platform!='linux' or platform.machine()!=arch:
             raise ValueError('AppImage probe requires matching native Linux architecture')
-        if not os.access('/dev/fuse',os.R_OK|os.W_OK):
-            raise ValueError('native AppImage mounting requires accessible /dev/fuse')
+        if not os.access('/dev/fuse',os.R_OK|os.W_OK) or not shutil.which('fusermount3',path='/usr/bin:/bin'):
+            raise ValueError('native AppImage mounting requires accessible /dev/fuse and fusermount3')
         with tempfile.TemporaryDirectory(prefix='erlkonig-release-') as temp:
             inspect_appimage(artifact,target,app,Path(temp)/'payload')
+            # The runtime probe reports the bytes its launched payload PID ran;
+            # they must be the payload whose notices and AppRun were inspected.
+            expected=hashlib.sha256((Path(temp)/'payload/usr/bin/erlkonig').read_bytes()).hexdigest()
             # Launch the exact final AppImage, not the extracted binary. A static
             # inspection result can never produce this runtime acceptance receipt.
             subprocess.run(['dbus-run-session','--','xvfb-run','-a',sys.executable,str(script),str(artifact),
@@ -77,6 +81,8 @@ def probe(artifact,target,app,fixture,root):
                 subprocess.run(['hdiutil','detach',str(mount)],check=True)
     result=(root/'runtime/result.json').read_bytes()
     if json.loads(result)['status']!='passed': raise ValueError('native probe result did not pass')
+    if target!='aarch64-apple-darwin' and json.loads(result)['payload_sha256']!=expected:
+        raise ValueError('runtime payload differs from the inspected packaged payload')
     print(json.dumps({'runtime_result_sha256':hashlib.sha256(result).hexdigest(),'scope':'fixed native lifecycle probe on packaged executable'}))
 
 

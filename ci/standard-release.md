@@ -27,13 +27,26 @@ bytes, size/hash, native acceptance and transfer records. A static inspection
 receipt is never accepted as a native receipt. No x86_64 result is inferred
 from an ARM64 build.
 
-The final-package probe checks matching native architecture, accessible FUSE,
-AppRun and packaged notices, then passes the exact AppImage path to the existing
-isolated Xvfb/X11 first-run/seeded ownership-forwarding-shutdown probe. This
-recipe has not executed against the current AppImage. In particular, the
-retained probe's PID/listener assumptions through the AppImage mount/child
-lifecycle require actual validation before any acceptance receipt. It does not
-establish Wayland/KDE, native Quit/menu, peer exchange or real client behavior.
+The final-package probe checks matching native architecture, accessible FUSE
+(`/dev/fuse` and `fusermount3`, from `fuse3`), AppRun and packaged notices, then
+passes the exact AppImage path to the isolated Xvfb/X11 first-run/seeded
+ownership-forwarding-shutdown probe. That probe requires every launched owner
+and forwarder PID to be the payload running from its own case's mount of that
+image, records the executed payload hash (which must equal the inspected
+extraction), and requires each launch's mount and FUSE helper under the case
+root to be gone within 15 s of exit. Helpers are this case's only when their
+environment's `TMPDIR` is under the case root; failure cleanup signals only
+those, through a pidfd after a PID/start-time check, and never another launch
+of the same image. It refuses optimized Python.
+
+`scripts/accept/linux-appimage-ownership.py` checks those assumptions with
+synthetic payloads on the pinned aarch64 type2 runtime only: exec hand-over,
+mount and helper release, a concurrent same-image launch in a separate root, a
+forwarder-style launch, PID-reuse refusal, and negative controls. It does not
+run the app, Xvfb or x86_64. The full probe has not executed against a current
+AppImage, so the real app's PID/listener behaviour and its child processes
+(which must not outlive it) remain unvalidated. It does not establish
+Wayland/KDE, native Quit/menu, peer exchange or real client behavior.
 A failure or missing result prevents the native receipt; there is no substitute
 success marker. The previous client-isolation incident is not accepted.
 

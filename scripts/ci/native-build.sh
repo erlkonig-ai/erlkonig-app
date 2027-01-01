@@ -29,7 +29,7 @@ case "$target" in
       libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxrandr2 libxi6 \
       libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 \
       libwayland-egl1 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers \
-      xdg-utils dbus-x11 xvfb xauth lsof python3 file binutils squashfs-tools
+      xdg-utils dbus-x11 xvfb xauth lsof python3 file binutils squashfs-tools fuse3
     dpkg-query -W > "$output/native-packages.txt"
     ;;
   aarch64-apple-darwin)
