@@ -167,6 +167,7 @@
     }
   ],
   "unresolved": [
+    "The pinned public soma-client 0.1.0 crate lacks the soma_client camera, power and speaker modules erlkonig-core uses since app e608cd9, 22d53f1 and f5039c3, and the camera, camera_model, gaze and motion modules faculties uses since faculties b4f56dc9. The faculties and triblespace-rs pins also predate the checked-in Cargo.lock, whose faculties rusqlite/prost edges first exist at faculties e78ab945. No public soma source currently builds this checkout, so the development fetch cannot produce a buildable closure until a soma-client release or public soma revision is pinned together with lock-consistent sibling pins.",
     "Review linked upstream code and asset notices before distributing native binaries.",
     "Native smoke fixture for the new candidate, clean install/upgrade checks and hosted resource budget remain to be validated.",
     "Mac development DMG remains ad-hoc signed; Developer ID/notarization and App Store submission are separate trusted release work."
