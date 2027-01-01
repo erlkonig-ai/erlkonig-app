@@ -157,6 +157,13 @@
       "url": "https://github.com/ngerakines/riblt-rs",
       "commit": "d0737aeeac0f705ea0f26ebf7421a8b9f307b7d0",
       "public_ref_verified": true
+    },
+    {
+      "package": "iroh",
+      "url": "https://github.com/erlkonig-ai/iroh",
+      "commit": "41293408a2ffa13220481ce68cbda3ae8df2af7e",
+      "public_ref_verified": true,
+      "public_ref_status": "Fetched by commit without credentials on 2027-01-01 UTC (tree da2432ad787e10d9a823f38636e0f3301871bc66). Supplies iroh, iroh-base, iroh-dns, iroh-relay, iroh-mesh and xor-routing in Cargo.lock since app 7ae6ba9 and 45bc608."
     }
   ],
   "unresolved": [

@@ -49,6 +49,29 @@ def validate_sources(inputs, *, embedded_mini=False):
         raise ValueError('unexpected source closure')
 
 
+def lock_git_sources(lock_text):
+    """Every Git source a Cargo.lock resolves, as (repository URL, commit)."""
+    found = set()
+    for url in re.findall(r'^source = "git\+([^"]*)"$', lock_text, re.M):
+        match = re.fullmatch(r'(https://[^?#]+?)(?:\.git)?(?:\?rev=[0-9a-f]+)?#([0-9a-f]{40})', url)
+        if not match:
+            raise ValueError('Git dependency in Cargo.lock is not a revision pin: ' + url)
+        found.add((match[1], match[2]))
+    return found
+
+
+def validate_git_sources(inputs, lock_text):
+    """The verified Git pins are exactly the Git sources the lock resolves."""
+    pinned = {(re.sub(r'\.git$', '', item['url']), item['commit']) for item in inputs['git_patches']}
+    locked = lock_git_sources(lock_text)
+    if locked - pinned:
+        raise ValueError('Git dependency in Cargo.lock without a verified source pin: '
+                         + ', '.join(f'{url} {commit}' for url, commit in sorted(locked - pinned)))
+    if pinned - locked:
+        raise ValueError('Git source pin absent from Cargo.lock: '
+                         + ', '.join(f'{url} {commit}' for url, commit in sorted(pinned - locked)))
+
+
 def overlays(item):
     value = item.get('overlay', [])
     if isinstance(value, dict):
@@ -70,6 +93,7 @@ def validate(root, site, tag=None):
         if not (root/'ci/toolchains'/f'{target}.json').is_file():
             raise ValueError('retained native Rust1.98.0+wasm identity unavailable: '+target)
     validate_sources(inputs)
+    validate_git_sources(inputs, (root / 'Cargo.lock').read_text())
     if tag is not None:
         import sys
         sys.path.insert(0, str(site / 'scripts'))
@@ -161,6 +185,7 @@ def prepare_embedded_workspace(app, inputs):
     for name, key in [('Cargo.lock', 'retained_lock_sha256'), ('workspace.patch', 'workspace_patch_sha256')]:
         if hashlib.sha256((config / name).read_bytes()).hexdigest() != inputs['app'][key]:
             raise ValueError('embedded workspace input mismatch: ' + name)
+    validate_git_sources(inputs, (config / 'Cargo.lock').read_text())
 
     with tempfile.TemporaryDirectory(prefix='.erlkonig-embedded-', dir=app.parent) as temp:
         stage = Path(temp) / 'profile'
