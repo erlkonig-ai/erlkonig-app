@@ -36,6 +36,11 @@ triblespace-net = { path = "../triblespace-rs/triblespace-net" }
 trible = { path = "../triblespace-rs/trible", default-features = false }
 ed25519-dalek = "2.2"
 iroh-base = "1.0"
+# The node's organ (runtime/organ.rs): a body's senses over organ-live/1 on the
+# node's endpoint, framed as Soma frames them.
+iroh = "1.0"
+framed-stream = { package = "faculties-framed-stream", path = "../faculties/framed-stream" }
+soma-client = { path = "../soma/soma-client", default-features = false }
 tray-icon = { version = "0.26", default-features = false }
 winit = { version = "0.30", default-features = false }
 objc2 = "0.6"

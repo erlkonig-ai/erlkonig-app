@@ -5,6 +5,7 @@ use faculties::hear::room::{
     RoomAddressingConfig,
     live::{
         self, RoomHearingModelSource, RoomHearingOptions, RoomHearingSession, RoomHearingState,
+        RoomMicSource,
     },
 };
 use serde::Deserialize;
@@ -52,7 +53,13 @@ pub struct RoomHearingConfig {
         fn(RoomHearingSession, &AtomicBool, &mut dyn FnMut(&live::RoomHearingHealth)) -> Result<()>,
     >,
     pub workspace: String,
-    soma_url: String,
+    /// Pull the microphone from Soma's HTTP capture at this origin ...
+    #[serde(default)]
+    soma_url: Option<String>,
+    /// ... or take it from this body's pushes into the node's organ over
+    /// organ-live/1 (its endpoint id). Exactly one of the two.
+    #[serde(default)]
+    organ_sender: Option<String>,
     from: String,
     to: String,
     #[serde(default)]
@@ -92,9 +99,20 @@ impl RoomHearingConfig {
         );
         self.options()?.validate()
     }
+    /// The organ sender this room listens to, when it listens through the organ.
+    pub fn organ_sender(&self) -> Option<&str> {
+        self.organ_sender.as_deref()
+    }
     fn options(&self) -> Result<RoomHearingOptions> {
+        let mic = match (&self.soma_url, &self.organ_sender) {
+            (Some(url), None) => RoomMicSource::Soma(url.clone()),
+            (None, Some(sender)) => RoomMicSource::Organ {
+                sender: sender.clone(),
+            },
+            _ => anyhow::bail!("room hearing needs exactly one of soma_url and organ_sender"),
+        };
         Ok(RoomHearingOptions {
-            soma_url: self.soma_url.clone(),
+            mic,
             from: self.from.clone(),
             to: self.to.clone(),
             header: self.header.clone(),

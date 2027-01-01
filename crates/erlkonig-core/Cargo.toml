@@ -35,6 +35,9 @@ triblespace-net.workspace = true
 trible.workspace = true
 ed25519-dalek.workspace = true
 iroh-base.workspace = true
+iroh.workspace = true
+framed-stream.workspace = true
+soma-client.workspace = true
 zeroize.workspace = true
 tracing-subscriber.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

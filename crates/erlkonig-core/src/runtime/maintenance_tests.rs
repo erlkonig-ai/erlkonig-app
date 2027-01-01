@@ -241,6 +241,7 @@ fn slow_session(stop_early: bool, slow_discovery: bool) {
             None,
             Attempt::new(key.author()),
             &mut false,
+            None,
         )
     });
     // Keep cleanup outside the observation closure so a failed read or assertion
