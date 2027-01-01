@@ -60,6 +60,12 @@ pub struct RoomHearingConfig {
     /// organ-live/1 (its endpoint id). Exactly one of the two.
     #[serde(default)]
     organ_sender: Option<String>,
+    /// The room this body speaks for: say requests addressed to it
+    /// (`discord_say` with `room`) are spoken through the organ sender's
+    /// speaker, with Discord live's speech worker. One room speaker per
+    /// (workspace, room).
+    #[serde(default)]
+    room: Option<String>,
     from: String,
     to: String,
     #[serde(default)]
@@ -97,11 +103,22 @@ impl RoomHearingConfig {
             !self.workspace.trim().is_empty(),
             "room-hearing workspace required"
         );
+        if let Some(room) = &self.room {
+            ensure!(
+                self.organ_sender.is_some(),
+                "a room speaks through its body: room needs organ_sender"
+            );
+            faculties::discord::SayPlace::Room(room.clone()).validate()?;
+        }
         self.options()?.validate()
     }
     /// The organ sender this room listens to, when it listens through the organ.
     pub fn organ_sender(&self) -> Option<&str> {
         self.organ_sender.as_deref()
+    }
+    /// The room it speaks for, when it speaks (through the organ sender).
+    pub fn room(&self) -> Option<&str> {
+        self.room.as_deref()
     }
     fn options(&self) -> Result<RoomHearingOptions> {
         let mic = match (&self.soma_url, &self.organ_sender) {

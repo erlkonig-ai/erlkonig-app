@@ -143,6 +143,25 @@ impl OrganIntake {
     }
 }
 
+/// A room's body for the room speaker ([`faculties::discord::room`]): its
+/// speaker, reached through this intake's connection to the configured sender,
+/// never to whichever body happens to be connected.
+pub struct OrganBody {
+    pub intake: OrganIntake,
+    pub sender: EndpointId,
+}
+
+impl faculties::discord::room::RoomBody for OrganBody {
+    fn speak(
+        &self,
+        pcm: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SpeakReceipt>> + Send>> {
+        let intake = self.intake.clone();
+        let sender = self.sender;
+        Box::pin(async move { intake.speak(Some(sender), "room-voice", false, pcm).await })
+    }
+}
+
 /// Parse a configured sender: an endpoint id as iroh prints it.
 pub fn parse_sender(text: &str) -> Result<EndpointId> {
     text.trim()
@@ -742,6 +761,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(gone.to_string().contains("no body"), "{gone}");
+        body.close().await;
+        owner.close().await;
+    }
+
+    /// A room's body speaks through its configured sender only: with another
+    /// body as the sole one connected, the room is not spoken through it.
+    #[tokio::test]
+    async fn a_rooms_body_is_its_configured_sender_and_no_other() {
+        use faculties::discord::room::RoomBody;
+        let (intake, _sessions) = intake();
+        let (owner, body, connection) = connected_body(&intake).await;
+        let robot = iroh::MlDsa44SecretKey::from_seed(&[5; 32])
+            .unwrap()
+            .endpoint_id();
+        let stranger = iroh::MlDsa44SecretKey::from_seed(&[6; 32])
+            .unwrap()
+            .endpoint_id();
+
+        let playing = {
+            let connection = connection.clone();
+            tokio::spawn(async move { body_plays(&connection).await })
+        };
+        let (pcm, speech) = tokio::sync::mpsc::channel(4);
+        let room = OrganBody {
+            intake: intake.clone(),
+            sender: robot,
+        };
+        let speaking = tokio::spawn(room.speak(speech));
+        pcm.send(vec![1; 480]).await.unwrap();
+        drop(pcm);
+        assert_eq!(speaking.await.unwrap().unwrap().status, "played");
+        let (hello, samples) = playing.await.unwrap();
+        assert_eq!((hello.as_str(), samples), ("speak-live room-voice", 480));
+
+        let (_pcm, speech) = tokio::sync::mpsc::channel(1);
+        let elsewhere = OrganBody {
+            intake: intake.clone(),
+            sender: stranger,
+        };
+        let refused = elsewhere.speak(speech).await.unwrap_err();
+        assert!(refused.to_string().contains("no body"), "{refused}");
+
+        connection.close(0u32.into(), b"done");
         body.close().await;
         owner.close().await;
     }

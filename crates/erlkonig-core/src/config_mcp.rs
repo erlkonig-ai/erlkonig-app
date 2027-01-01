@@ -1124,6 +1124,7 @@ impl ConfigMcp {
                         "room_hearing_wakes":status.room_hearing_wakes,
                         "room_hearing_reconnects":status.room_hearing_reconnects,
                         "room_hearing_problem":status.room_hearing_problem,
+                        "room_voice":status.room_voice,
                         "gaze_reflex_running":status.gaze_reflex_running,
                         "gaze_reflex_state":if status.gaze_reflex_state.is_empty() { "disabled" } else { &status.gaze_reflex_state },
                         "gaze_reflex_ticks":status.gaze_reflex_ticks,

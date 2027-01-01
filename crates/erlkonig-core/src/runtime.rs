@@ -956,6 +956,54 @@ impl Runtime {
                 app.status.clone(),
             )?);
         }
+        // The room speaks for itself through its body, with Discord live's
+        // speech worker.
+        // Only the speech worker is shared: the room's say requests are asked
+        // and settled in the room's own workspace, selected as room hearing
+        // selects it, never in Discord live's.
+        let room_voice = match control.room_hearing() {
+            Some(config) => match (config.room(), config.organ_sender()) {
+                (Some(room), Some(sender)) => {
+                    let sender = match organ::parse_sender(sender) {
+                        Ok(sender) => sender,
+                        Err(error) => { let _ = app.finish(); return Err(error); }
+                    };
+                    let selected = with_node(&app.node, |node| node.config()?.select_workspace(&config.workspace));
+                    let workspace = match selected {
+                        Ok(workspace) => workspace,
+                        Err(error) => { let _ = app.finish(); return Err(error); }
+                    };
+                    let requests = faculties::discord::Discord::with_storage(
+                        app.shared_storage.clone().with_workspace(workspace, writer.id()),
+                    );
+                    Some((config.workspace.clone(), room.to_owned(), sender, requests))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        let prepared_discord_live = match (prepared_discord_live, room_voice, &organ_intake) {
+            (Some((discord_cfg, initial_live)), Some((workspace, room, sender, requests)), Some(intake)) => {
+                let voice = format!("room {room} in workspace {workspace} through body {sender}");
+                eprintln!("Erlkonig room voice: {voice}.");
+                update(&app.status, |s| s.room_voice = Some(voice));
+                let body = organ::OrganBody { intake: intake.clone(), sender };
+                let live = initial_live.with_room(faculties::discord::room::RoomSpeaker {
+                    room,
+                    body: Arc::new(body),
+                    requests,
+                });
+                Some((discord_cfg, live))
+            }
+            (None, Some((_, room, _, _)), _) => {
+                eprintln!(
+                    "Erlkonig room voice: room {room} is configured, but there is no Discord live \
+                     voice to speak with; nothing will be spoken in it"
+                );
+                None
+            }
+            (prepared, _, _) => prepared,
+        };
         if let Some((discord_cfg, initial_live)) = prepared_discord_live {
             let discord_stop = app.stop.subscribe();
             let discord_status = app.status.clone();

@@ -143,6 +143,10 @@ pub struct Status {
     pub room_hearing_reconnects: u64,
     #[serde(default)]
     pub room_hearing_problem: Option<String>,
+    /// The room this owner speaks for and through which body, with its
+    /// workspace: one room speaker per (workspace, room).
+    #[serde(default)]
+    pub room_voice: Option<String>,
     #[serde(default)]
     pub gaze_reflex_running: bool,
     #[serde(default)]
