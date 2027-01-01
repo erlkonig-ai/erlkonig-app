@@ -58,7 +58,11 @@ checks = []
 with tempfile.TemporaryDirectory(prefix="erlkonig-packaging-inputs-") as directory:
     root = Path(directory)
     app = root / "erlkonig-app"
-    shutil.copytree(SOURCE, app)
+    # A linked worktree's .git is a file pointing into the original repo.
+    # The fixture creates and commits to its own repositories below.
+    shutil.copytree(SOURCE, app, ignore=shutil.ignore_patterns(".git", "target", "__pycache__"))
+    if os.path.lexists(app / ".git"):
+        raise RuntimeError("packaging fixture inherited repository metadata")
     for name in helper.REPOSITORIES - {"erlkonig-app", "soma"}:
         (root / name).mkdir()
         (root / name / "source.txt").write_text("synthetic " + name)
