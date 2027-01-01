@@ -16,6 +16,15 @@
 //! one cancels the older stream (even a stalled one), and an older one that
 //! finishes its hello late is refused. Other senses are read to their end and
 //! not kept: nothing in the owner consumes a camera stream from the organ yet.
+//!
+//! The same connection carries the owner's voice the other way
+//! ([`OrganIntake::speak`]): a bidirectional stream with the hello
+//! `speak-live <label>` (and ` preempt` to cut what the body is playing), a
+//! framed stream of 24 kHz mono PCM in unit samples, END, and the body's
+//! [`SpeakReceipt`] back on the other half once the speech drained. The body
+//! plays it through its one playback slot, so its speaker log, and with it the
+//! speaker changes on the microphone stream, cover the owner's voice too: room
+//! hearing holds it out by capture coordinates. Dropping the speech cuts it.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -24,9 +33,10 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, bail, ensure};
 use faculties::hear::room::live::{MicRecord, MicSession};
-use framed_stream::{Frame, FramedReader, UNIT_SAMPLES};
-use iroh::endpoint::{Connection, RecvStream};
+use framed_stream::{EndStatus, Frame, FramedReader, FramedWriter, UNIT_SAMPLES};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh_base::EndpointId;
+pub use soma_client::speaker::SpeakReceipt;
 use triblespace_net::peer::ServedProtocol;
 
 /// The ephemeral live organ protocol.
@@ -46,6 +56,8 @@ pub struct OrganIntake {
     next_order: Arc<AtomicU64>,
     /// The current microphone session: its order and how to cancel its stream.
     current_mic: Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>,
+    /// The bodies connected now, the newest connection of each sender.
+    bodies: Arc<Mutex<Vec<(EndpointId, Connection)>>>,
 }
 
 impl OrganIntake {
@@ -56,7 +68,52 @@ impl OrganIntake {
             mic,
             next_order: Arc::default(),
             current_mic: Arc::default(),
+            bodies: Arc::default(),
         })
+    }
+
+    /// Speak through a connected body's speaker. `body` names the sender; with
+    /// `None` the one body connected now is meant, and several are an error.
+    /// `pcm` is 24 kHz mono in chunks of any length; the speech ends when its
+    /// sender is dropped, and the body answers once it drained (`played`), or
+    /// at once when it cannot play (`busy` unless `preempt`, `refused`).
+    /// Dropping the returned future cuts the speech (barge-in).
+    pub async fn speak(
+        &self,
+        body: Option<EndpointId>,
+        label: &str,
+        preempt: bool,
+        pcm: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    ) -> Result<SpeakReceipt> {
+        check_label(label)?;
+        let connection = {
+            let bodies = self.bodies.lock().unwrap();
+            let mut matching = bodies
+                .iter()
+                .filter(|(sender, _)| body.is_none_or(|body| *sender == body));
+            match (matching.next(), matching.next()) {
+                (Some((_, connection)), None) => connection.clone(),
+                (None, _) => bail!("no body is connected to speak through"),
+                (Some(_), Some(_)) => {
+                    bail!("several bodies are connected; name the one to speak through")
+                }
+            }
+        };
+        speak_over(&connection, label, preempt, pcm).await
+    }
+
+    fn connected(&self, sender: EndpointId, connection: &Connection) {
+        let mut bodies = self.bodies.lock().unwrap();
+        bodies.retain(|(known, _)| *known != sender);
+        bodies.push((sender, connection.clone()));
+    }
+
+    fn gone(&self, connection: &Connection) {
+        let id = connection.stable_id();
+        self.bodies
+            .lock()
+            .unwrap()
+            .retain(|(_, known)| known.stable_id() != id);
     }
 
     /// Make the stream numbered `order` the current microphone session,
@@ -100,6 +157,7 @@ async fn serve(connection: Connection, intake: OrganIntake) {
         return;
     }
     eprintln!("organ: {peer}: sender connected");
+    intake.connected(peer, &connection);
     loop {
         match connection.accept_uni().await {
             Ok(stream) => {
@@ -110,6 +168,7 @@ async fn serve(connection: Connection, intake: OrganIntake) {
             }
             Err(error) => {
                 eprintln!("organ: {peer}: sender gone: {error}");
+                intake.gone(&connection);
                 return;
             }
         }
@@ -232,6 +291,117 @@ fn read_session(
     }
 }
 
+/// One speech on `connection`: hello and framed PCM out, the receipt back.
+/// The receipt is read while the speech is sent, so a body that cannot play
+/// answers at once and the rest is not sent.
+async fn speak_over(
+    connection: &Connection,
+    label: &str,
+    preempt: bool,
+    mut pcm: tokio::sync::mpsc::Receiver<Vec<i16>>,
+) -> Result<SpeakReceipt> {
+    use soma_client::speaker::{SPEAK_CONTENT_TYPE, SPEAK_HELLO};
+    let (send, mut recv) = connection.open_bi().await.context("open a speak stream")?;
+    let receipt = async {
+        let line = recv
+            .read_to_end(4096)
+            .await
+            .context("read the body's speak receipt")?;
+        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        serde_json::from_slice::<SpeakReceipt>(line).context("a speak receipt that is not one")
+    };
+    let sending = async move {
+        // Until the speech is finished, dropping it resets the stream.
+        let mut send = CutOnDrop(Some(send));
+        let stream = send.0.as_mut().expect("armed");
+        let spool = Spool::default();
+        let hello = if preempt {
+            format!("{SPEAK_HELLO} {label} preempt\n")
+        } else {
+            format!("{SPEAK_HELLO} {label}\n")
+        };
+        let mut writer = FramedWriter::open(spool.clone(), SPEAK_CONTENT_TYPE, UNIT_SAMPLES)?;
+        let mut bytes = hello.into_bytes();
+        bytes.extend(spool.take());
+        stream.write_all(&bytes).await?;
+        while let Some(chunk) = pcm.recv().await {
+            if chunk.is_empty() {
+                continue;
+            }
+            let payload: Vec<u8> = chunk
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            writer.record(&payload, chunk.len() as u64)?;
+            stream.write_all(&spool.take()).await?;
+        }
+        writer.finish(EndStatus::Complete)?;
+        stream.write_all(&spool.take()).await?;
+        stream.finish()?;
+        // Finished: from here the stream must not be reset, or the body loses
+        // the end of the speech it has not read yet.
+        send.0.take();
+        anyhow::Ok(())
+    };
+    tokio::pin!(receipt, sending);
+    let mut sent = false;
+    loop {
+        tokio::select! {
+            receipt = &mut receipt => return receipt,
+            outcome = &mut sending, if !sent => {
+                sent = true;
+                // A body that refused stops reading; its receipt says why.
+                if let Err(error) = outcome {
+                    eprintln!("organ: speak {label}: sending stopped: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+/// A speak stream's send half that is reset unless it was finished.
+struct CutOnDrop(Option<SendStream>);
+
+impl Drop for CutOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut stream) = self.0.take() {
+            let _ = stream.reset(0u32.into());
+        }
+    }
+}
+
+/// A `Write` the framed writer fills and the async side drains.
+#[derive(Clone, Default)]
+struct Spool(Arc<Mutex<Vec<u8>>>);
+
+impl Spool {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+impl std::io::Write for Spool {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_label(label: &str) -> Result<()> {
+    ensure!(
+        !label.is_empty()
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)),
+        "the label {label:?} is not a plain name"
+    );
+    Ok(())
+}
+
 fn read_hello(reader: &mut impl Read) -> Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -250,13 +420,7 @@ fn read_hello(reader: &mut impl Read) -> Result<String> {
     let label = line
         .strip_prefix("sense-live ")
         .with_context(|| format!("not an organ-live/1 hello: {line:?}"))?;
-    ensure!(
-        !label.is_empty()
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)),
-        "the sense label {label:?} is not a plain name"
-    );
+    check_label(label)?;
     Ok(label.to_string())
 }
 
@@ -294,7 +458,6 @@ impl Read for ChunkReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use framed_stream::{EndStatus, FramedWriter};
 
     fn stream_bytes(label: &str, content_type: &str, unit: &str, records: &[Vec<u8>]) -> Vec<u8> {
         let mut out = format!("sense-live {label}\n").into_bytes();
@@ -435,5 +598,223 @@ mod tests {
         let late = read_session(&bytes[..], "robot".into(), 4, &intake, cancel()).unwrap_err();
         assert!(late.to_string().contains("older"), "{late}");
         assert!(sessions.try_recv().is_err());
+    }
+
+    /// An owner endpoint serving the intake, and a body (the configured
+    /// robot key) connected to it; returns the body's side once the intake
+    /// knows it.
+    async fn connected_body(intake: &OrganIntake) -> (iroh::Endpoint, iroh::Endpoint, Connection) {
+        let provider = triblespace_net::transport::iroh::transport_crypto_provider;
+        let bind = |seed: u8, alpns: Vec<Vec<u8>>| async move {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .crypto_provider(provider())
+                .relay_mode(iroh::RelayMode::Disabled)
+                .identity(iroh::MlDsa44SecretKey::from_seed(&[seed; 32]).unwrap())
+                .alpns(alpns)
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .bind()
+                .await
+                .unwrap()
+        };
+        let owner = bind(9, vec![LIVE_ALPN.to_vec()]).await;
+        let body = bind(5, vec![]).await;
+        let port = owner
+            .bound_sockets()
+            .into_iter()
+            .find(|address| address.is_ipv4())
+            .unwrap()
+            .port();
+        let address = iroh_base::EndpointAddr::from(owner.id())
+            .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let accepting = {
+            let owner = owner.clone();
+            let accept = intake.protocol().accept;
+            tokio::spawn(async move {
+                let connection = owner.accept().await.unwrap().await.unwrap();
+                accept(connection);
+            })
+        };
+        let connection = body.connect(address, LIVE_ALPN).await.unwrap();
+        accepting.await.unwrap();
+        for _ in 0..200 {
+            if !intake.bodies.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            intake.bodies.lock().unwrap().len(),
+            1,
+            "the intake knows the body"
+        );
+        (owner, body, connection)
+    }
+
+    /// The body's half of one speak stream, as Soma answers it: the hello,
+    /// the framed speech to its END, and a `played` receipt.
+    async fn body_plays(connection: &Connection) -> (String, u64) {
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let bytes = recv.read_to_end(1 << 20).await.unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let hello = String::from_utf8(bytes[..split].to_vec()).unwrap();
+        let mut frames = FramedReader::open(&bytes[split + 1..]).unwrap();
+        frames
+            .require_content_type(soma_client::speaker::SPEAK_CONTENT_TYPE)
+            .unwrap();
+        assert_eq!(frames.unit(), UNIT_SAMPLES);
+        let mut samples = 0;
+        loop {
+            match frames.next_frame().unwrap() {
+                Frame::Record(record) => {
+                    assert_eq!(record.payload.len() as u64, 2 * record.extent);
+                    samples += record.extent;
+                }
+                Frame::End(status) => {
+                    assert_eq!(status, EndStatus::Complete);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let receipt = SpeakReceipt {
+            status: "played".into(),
+            samples,
+            underrun_samples: 0,
+            reason: None,
+        };
+        let mut line = serde_json::to_vec(&receipt).unwrap();
+        line.push(b'\n');
+        send.write_all(&line).await.unwrap();
+        send.finish().unwrap();
+        let _ = send.stopped().await;
+        (hello, samples)
+    }
+
+    #[tokio::test]
+    async fn the_owner_speaks_through_the_connected_body_and_reads_its_receipt() {
+        let (intake, _sessions) = intake();
+        let (owner, body, connection) = connected_body(&intake).await;
+        let playing = {
+            let connection = connection.clone();
+            tokio::spawn(async move { body_plays(&connection).await })
+        };
+        let (pcm, speech) = tokio::sync::mpsc::channel(4);
+        let speaking = {
+            let intake = intake.clone();
+            tokio::spawn(async move { intake.speak(None, "owner-voice", true, speech).await })
+        };
+        for k in 0..3i16 {
+            pcm.send(vec![k; 480]).await.unwrap();
+        }
+        pcm.send(Vec::new()).await.unwrap();
+        drop(pcm);
+        let receipt = speaking.await.unwrap().unwrap();
+        assert_eq!(receipt.status, "played");
+        assert_eq!(receipt.samples, 3 * 480);
+        let (hello, samples) = playing.await.unwrap();
+        assert_eq!(hello, "speak-live owner-voice preempt");
+        assert_eq!(samples, 3 * 480);
+
+        // A label that is not a plain name never reaches the body.
+        let (_pcm, speech) = tokio::sync::mpsc::channel(1);
+        assert!(
+            intake
+                .speak(None, "owner voice", false, speech)
+                .await
+                .is_err()
+        );
+
+        // A body that is gone cannot be spoken through.
+        connection.close(0u32.into(), b"done");
+        for _ in 0..200 {
+            if intake.bodies.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (_pcm, speech) = tokio::sync::mpsc::channel(1);
+        let gone = intake
+            .speak(None, "owner-voice", false, speech)
+            .await
+            .unwrap_err();
+        assert!(gone.to_string().contains("no body"), "{gone}");
+        body.close().await;
+        owner.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_body_answers_at_once_and_dropping_the_speech_cuts_it() {
+        let (intake, _sessions) = intake();
+        let (owner, body, connection) = connected_body(&intake).await;
+
+        // Busy: the body answers without reading the speech, which has not
+        // ended, and the owner has the receipt anyway.
+        let answering = {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                let (mut send, recv) = connection.accept_bi().await.unwrap();
+                drop(recv);
+                let receipt = SpeakReceipt {
+                    status: "busy".into(),
+                    samples: 0,
+                    underrun_samples: 0,
+                    reason: Some("another stream is playing".into()),
+                };
+                let mut line = serde_json::to_vec(&receipt).unwrap();
+                line.push(b'\n');
+                send.write_all(&line).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            })
+        };
+        let (pcm, speech) = tokio::sync::mpsc::channel(4);
+        pcm.send(vec![1; 480]).await.unwrap();
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            intake.speak(None, "owner-voice", false, speech),
+        )
+        .await
+        .expect("the receipt came before the speech ended")
+        .unwrap();
+        assert_eq!(busy.status, "busy");
+        answering.await.unwrap();
+        drop(pcm);
+
+        // Barge-in: the owner drops a speech in flight, and the body's read
+        // of it ends in a reset, not in an END.
+        let (read_some, got_some) = tokio::sync::oneshot::channel();
+        let listening = {
+            let connection = connection.clone();
+            tokio::spawn(async move {
+                let (_send, mut recv) = connection.accept_bi().await.unwrap();
+                let mut read_some = Some(read_some);
+                loop {
+                    match recv.read_chunk(1 << 16).await {
+                        Ok(Some(_)) => {
+                            if let Some(tell) = read_some.take() {
+                                let _ = tell.send(());
+                            }
+                        }
+                        Ok(None) => return "finished".to_string(),
+                        Err(error) => return error.to_string(),
+                    }
+                }
+            })
+        };
+        let (pcm, speech) = tokio::sync::mpsc::channel(4);
+        let speaking = {
+            let intake = intake.clone();
+            tokio::spawn(async move { intake.speak(None, "owner-voice", false, speech).await })
+        };
+        pcm.send(vec![2; 480]).await.unwrap();
+        got_some.await.unwrap();
+        speaking.abort();
+        let ended = listening.await.unwrap();
+        assert!(ended.contains("reset"), "{ended}");
+        drop(pcm);
+        connection.close(0u32.into(), b"done");
+        body.close().await;
+        owner.close().await;
     }
 }
