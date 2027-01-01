@@ -50,7 +50,7 @@ use num_rational::Ratio;
 use serde::Serialize;
 use triblespace::core::inline::encodings::money::{Amount, Euro};
 use triblespace::core::metadata;
-use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::BlobStoreGet;
 use triblespace::prelude::*;
 
 use super::decisions::{decisions_for_space, DecisionsReport, LeadDecision, LeadKind};
@@ -319,7 +319,7 @@ fn zero() -> Euros {
 
 fn texts(
     space: &TribleSet,
-    reader: &PileSnapshot,
+    reader: &impl BlobStoreGet,
     snaps: &[Id],
     attr: &Attribute<inlineencodings::Handle<blobencodings::UTF8String>>,
 ) -> Vec<String> {
@@ -458,13 +458,13 @@ fn single<T: Clone>(values: &[T]) -> Option<T> {
 }
 
 /// Context shared by the lists for one call.
-struct Ctx<'a> {
+struct Ctx<'a, R> {
     space: &'a TribleSet,
-    reader: &'a PileSnapshot,
+    reader: &'a R,
     heads: HashMap<Id, Vec<Id>>,
 }
 
-impl<'a> Ctx<'a> {
+impl<'a, R: BlobStoreGet> Ctx<'a, R> {
     fn all_heads(&self, anchor: Id) -> &[Id] {
         self.heads.get(&anchor).map_or(&[], Vec::as_slice)
     }
@@ -711,7 +711,7 @@ impl Doc {
     }
 }
 
-fn sales_documents(ctx: &Ctx) -> Vec<Doc> {
+fn sales_documents(ctx: &Ctx<'_, impl BlobStoreGet>) -> Vec<Doc> {
     let mut out = Vec::new();
     for (anchor,) in find!(
         (anchor: Id),
@@ -754,7 +754,7 @@ struct Allocations {
     unsure: HashMap<Id, Vec<UncertainAllocation>>,
 }
 
-fn allocations_by_document(ctx: &Ctx, docs: &HashMap<Id, String>) -> Allocations {
+fn allocations_by_document(ctx: &Ctx<'_, impl BlobStoreGet>, docs: &HashMap<Id, String>) -> Allocations {
     let mut out = Allocations::default();
     let mut seen = HashSet::new();
     for (alloc, pay) in find!(
@@ -819,7 +819,7 @@ struct Work {
     unsure: usize,
 }
 
-fn bookings_before(ctx: &Ctx, as_of: &str) -> HashMap<Id, Work> {
+fn bookings_before(ctx: &Ctx<'_, impl BlobStoreGet>, as_of: &str) -> HashMap<Id, Work> {
     let mut entry_day: HashMap<Id, (bool, Vec<String>)> = HashMap::new();
     let mut out: HashMap<Id, Work> = HashMap::new();
     for (line,) in find!(
@@ -944,7 +944,7 @@ fn subject_decisions(
 /// Compute the billing lists for `as_of` (`YYYY-MM-DD`, exclusive).
 pub fn billing_lists(
     space: &TribleSet,
-    reader: &PileSnapshot,
+    reader: &impl BlobStoreGet,
     as_of: &str,
 ) -> Result<BillingLists> {
     let as_of = parse_as_of(as_of)?;
@@ -1335,6 +1335,71 @@ pub fn billing_lists(
         sales_total_above_invoiced_net,
         above_net_forked_or_unknown: above_unsure,
         decision_diagnostics: decisions_report.diagnostics,
+    })
+}
+
+/// What a past-due answer covers and what it does not establish.
+pub const PAST_DUE_SCOPE: &str = "Sales invoices (l_261 doctype 285) whose Revolver record shows a \
+positive Offener Betrag (f_17) and a due date (f_25) strictly before as_of, plus past-due invoices \
+whose f_17 is not recorded. The balance and the payment allocations compared with it are both \
+Revolver's own records as observed when the source was read, so a row shows what Revolver \
+recorded: it never establishes that an invoice is unpaid, paid or settled. Forked or unknown rows \
+are listed apart and never totalled. No source_observed stamp means this workspace holds no \
+Revolver observation.";
+
+/// The past-due list of one Revolver source, bounded for a hosted caller.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PastDue {
+    pub as_of: String,
+    pub as_of_scope: String,
+    pub scope: String,
+    pub source_observed_earliest: Option<String>,
+    pub source_observed_latest: Option<String>,
+    /// Over every row, shown or not.
+    pub total: ListTotal,
+    /// Most rows returned per list.
+    pub limit: usize,
+    /// Definite rows, earliest due date first.
+    pub definite: Vec<PastDueRow>,
+    pub definite_not_shown: usize,
+    pub forked_or_unknown: Vec<PastDueRow>,
+    pub forked_or_unknown_not_shown: usize,
+    pub decision_diagnostics: Vec<String>,
+    pub decision_diagnostics_not_shown: usize,
+}
+
+fn keep_first<T>(rows: &mut Vec<T>, limit: usize) -> usize {
+    let dropped = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    dropped
+}
+
+/// The past-due list of [`billing_lists`], each list cut to `limit` rows with
+/// the number left out stated beside it.
+pub fn past_due(
+    space: &TribleSet,
+    reader: &impl BlobStoreGet,
+    as_of: &str,
+    limit: usize,
+) -> Result<PastDue> {
+    let lists = billing_lists(space, reader, as_of)?;
+    let mut definite = lists.past_due_with_balance;
+    let mut forked_or_unknown = lists.past_due_forked_or_unknown;
+    let mut decision_diagnostics = lists.decision_diagnostics;
+    Ok(PastDue {
+        as_of: lists.as_of,
+        as_of_scope: lists.as_of_scope,
+        scope: PAST_DUE_SCOPE.to_owned(),
+        source_observed_earliest: lists.source_observed_earliest,
+        source_observed_latest: lists.source_observed_latest,
+        total: lists.past_due_total,
+        limit,
+        definite_not_shown: keep_first(&mut definite, limit),
+        definite,
+        forked_or_unknown_not_shown: keep_first(&mut forked_or_unknown, limit),
+        forked_or_unknown,
+        decision_diagnostics_not_shown: keep_first(&mut decision_diagnostics, limit),
+        decision_diagnostics,
     })
 }
 
@@ -3529,5 +3594,141 @@ mod tests {
             !conflict_text.to_ascii_lowercase().contains("agreed"),
             "private scratch billing list must not emit an Agreed label:\n{conflict_text}"
         );
+    }
+
+    /// The ordinary hosted caller reads the Revolver records routed to its
+    /// workspace with the same reader as the CLI, bounded, and another
+    /// workspace on the same pile sees none of them.
+    #[test]
+    fn hosted_past_due_reads_the_routed_workspace_bounded_and_isolated() {
+        use crate::bookkeeping::{mcp::Erp, DEFAULT_SCOPE_ID};
+        use anybytes::Bytes;
+        use faculties::mcp::Faculty;
+        use faculties::out::{Out, Part};
+        use faculties::storage::Storage;
+        use serde_json::{json, Value};
+        use std::collections::BTreeMap;
+        use triblespace::core::collection::policy::private_policy;
+
+        let f = fixture();
+        // A second observation of RE-701 at the same stamp with another
+        // balance, and a past-due invoice whose balance is not recorded.
+        f.table(
+            "l_261",
+            &[
+                sales("701", "285", "RE-701", "500", "1000000", "1190000", "490000", "2026-07-16", "12"),
+                sales("706", "285", "RE-706", "500", "100000", "119000", "\\N", "2026-07-20", "12"),
+            ],
+        );
+        f.ingest();
+        let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+        let cli = past_due(&snap.facts, &snap.reader, "2026-08-13", 50).unwrap();
+        drop(snap);
+
+        let storage = Storage::shared_local(f.pile.clone(), Some(f.key.clone()));
+        let other = storage
+            .with_pile(|pile, signer| {
+                Ok(pile
+                    .collection("synthetic workspace B erp", private_policy(signer.verifying_key()))?
+                    .handle())
+            })
+            .unwrap();
+        let workspace = |handle| {
+            Erp::with_storage(
+                storage
+                    .clone()
+                    .with_collections(BTreeMap::from([(DEFAULT_SCOPE_ID, handle)])),
+            )
+        };
+        let (a, b) = (workspace(f.collection), workspace(other));
+        let ask = |erp: &Erp, args: Value| -> Value {
+            let mut text = String::new();
+            erp.call(
+                "erp_revolver_past_due",
+                Bytes::from(serde_json::to_vec(&args).unwrap()),
+                &mut Out::new(&mut |part| {
+                    if let Part::Text { text: value } = part {
+                        text.push_str(&value);
+                    }
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let before = fs::read(&f.pile).unwrap();
+        let hosted = ask(&a, json!({"as_of": "2026-08-13"}));
+        assert_eq!(hosted, serde_json::to_value(&cli).unwrap(), "hosted and CLI read the same records alike");
+
+        let numbers = |rows: &Value| -> Vec<String> {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let mut n: Vec<String> = r["invoice"]["observations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|o| o["number"].as_array().unwrap().iter())
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    n.dedup();
+                    n.join("|")
+                })
+                .collect()
+        };
+        assert_eq!(numbers(&hosted["definite"]), ["RE-704"], "paid, not-yet-due and unset-due stay out");
+        assert_eq!(hosted["definite"][0]["allocation_check"], "differs");
+        assert_eq!(hosted["definite"][0]["outstanding_eur"], "476.00 EUR");
+        let unsure = numbers(&hosted["forked_or_unknown"]);
+        assert_eq!(
+            unsure.iter().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["RE-701".to_owned(), "RE-706".to_owned()]),
+            "listed apart, ordered by record"
+        );
+        let row = |n: &str| &hosted["forked_or_unknown"][unsure.iter().position(|u| u == n).unwrap()];
+        let forked = row("RE-701");
+        let balances: BTreeSet<String> = forked["invoice"]["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|o| o["outstanding_eur"].as_array().unwrap().iter())
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            balances,
+            BTreeSet::from(["490.00 EUR".to_owned(), "590.00 EUR".to_owned()]),
+            "both competing balances are shown, neither chosen"
+        );
+        assert!(forked["outstanding_eur"].is_null());
+        assert!(row("RE-706")["uncertain"][0]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"));
+        assert_eq!(
+            hosted["total"],
+            json!({"rows": 1, "total_eur": "476.00 EUR", "rows_outside_total": 0, "forked_or_unknown_rows": 2})
+        );
+        assert!(hosted["scope"].as_str().unwrap().contains("never establishes"));
+        assert!(hosted["as_of_scope"].as_str().unwrap().contains("as recorded when the source was observed"));
+        assert!(hosted["source_observed_latest"].is_string());
+
+        let bounded = ask(&a, json!({"as_of": "2026-08-13", "limit": 1}));
+        assert_eq!(numbers(&bounded["forked_or_unknown"]), [unsure[0].clone()], "the first row by record");
+        assert_eq!(bounded["forked_or_unknown_not_shown"], 1);
+        assert_eq!(bounded["definite_not_shown"], 0);
+        assert_eq!(bounded["total"], hosted["total"], "the total covers rows left out");
+
+        let earlier = ask(&a, json!({"as_of": "2026-07-17"}));
+        assert_eq!(numbers(&earlier["definite"]), Vec::<String>::new(), "RE-704 is due on 2026-08-01");
+        assert_eq!(numbers(&earlier["forked_or_unknown"]), ["RE-701"], "RE-706 is due on 2026-07-20");
+
+        let empty = ask(&b, json!({"as_of": "2026-08-13"}));
+        assert_eq!(empty["definite"], json!([]));
+        assert_eq!(empty["forked_or_unknown"], json!([]));
+        assert!(empty["source_observed_latest"].is_null(), "B holds no Revolver observation");
+        assert_eq!(empty["total"]["rows"], 0);
+        storage.close().unwrap();
+        assert_eq!(fs::read(&f.pile).unwrap(), before, "reads write nothing");
     }
 }

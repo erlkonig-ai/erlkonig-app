@@ -1032,6 +1032,8 @@ fn schema_registration_does_not_open_a_pile_key_or_configuration() {
             "erp_project_summary",
             "erp_projects_list",
             "erp_document_render",
+            "erp_revolver_past_due",
+            "erp_datev_reference",
         ])
     );
     let mut server = session(&dispatch);
@@ -3756,4 +3758,58 @@ fn switched_node_local_secrets_preflights_and_erp_sign_with_active_key() {
             assert_eq!(commit.public_key(), expected_key);
         }
     }
+}
+
+// Synthetic DATEV export only; no live files, credentials or piles.
+const DATEV_CSV: &str = "\"EXTF\";700;21;\"Buchungsstapel\";13;20310502103000000;;\"\";\"\";\"\";10001;20002;20310101;4;20310101;20311231;\"Synthetic\";\"\";1;;0;\"EUR\"\n\
+Umsatz;S/H;WKZ;Kurs;Basis;WKZ-Basis;Konto;Gegenkonto;BU;Belegdatum;Belegfeld1;Belegfeld2;Skonto;Buchungstext\n\
+119,00;S;EUR;;;;10000;8400;3;0512;\"RE-1\";\"\";;\"Synthetic invoice\"\n\
+116,62;H;EUR;;;;1200;10000;;2012;\"RE-1\";\"\";\"2,38\";\"Synthetic payment\"\n";
+
+#[test]
+fn erp_evidence_questions_answer_only_from_the_request_workspace() {
+    let f = Fixture::new();
+    let original = f.dir.path().join("synthetic-datev.csv");
+    fs::write(&original, DATEV_CSV).unwrap();
+    let a = f.workspace_with_erp("Same label");
+    let b = f.workspace_with_erp("Same label");
+    let ws = |w: &Workspace| format!("{:X}", w.id);
+    let imported: Value = serde_json::from_str(
+        &f.call(
+            "erp_datev_import",
+            json!({
+                "workspace": ws(&a), "path": original, "name": "synthetic-datev.csv",
+                "actor": format!("{:X}", genid().id),
+            }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imported["records"], 2);
+    let before = fs::read(&f.dispatch.node.pile).unwrap();
+    let reference = |w: &Workspace| -> Value {
+        serde_json::from_str(
+            &f.call("erp_datev_reference", json!({"workspace": ws(w), "reference": "RE-1"}))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let in_a = reference(&a);
+    assert_eq!(in_a["matched_bookings"], 2, "{in_a:#}");
+    let amounts: BTreeSet<_> = in_a["bookings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["amount_eur"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(amounts, BTreeSet::from(["119.00 EUR".to_owned(), "-116.62 EUR".to_owned()]));
+    assert_eq!(reference(&b)["matched_bookings"], 0);
+    let past_due: Value = serde_json::from_str(
+        &f.call("erp_revolver_past_due", json!({"workspace": ws(&b), "as_of": "2031-12-31"}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(past_due["definite"], json!([]));
+    assert!(past_due["source_observed_latest"].is_null());
+    assert_eq!(fs::read(&f.dispatch.node.pile).unwrap(), before, "both questions are reads");
 }

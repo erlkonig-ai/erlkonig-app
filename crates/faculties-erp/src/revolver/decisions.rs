@@ -33,7 +33,7 @@ use triblespace::core::collection::records::CollectionHandle;
 use triblespace::core::inline::encodings::money::{Amount, Euro};
 use triblespace::core::inline::TryToInline;
 use triblespace::core::metadata;
-use triblespace::core::repo::pile::PileSnapshot;
+use triblespace::core::repo::BlobStoreGet;
 use triblespace::core::repo::SnapshotSource;
 use triblespace::macros::id_hex;
 use triblespace::prelude::*;
@@ -739,7 +739,7 @@ fn live_decisions_for_author<'a>(
 
 fn read_text_values(
     space: &TribleSet,
-    reader: &PileSnapshot,
+    reader: &impl BlobStoreGet,
     entity: Id,
     attr: &Attribute<inlineencodings::Handle<blobencodings::UTF8String>>,
     label: &str,
@@ -768,7 +768,7 @@ fn read_text_values(
 
 fn parse_decision(
     space: &TribleSet,
-    reader: &PileSnapshot,
+    reader: &impl BlobStoreGet,
     id: Id,
 ) -> std::result::Result<ParsedDecision, MalformedDecision> {
     let mut problems = Vec::new();
@@ -952,7 +952,7 @@ fn parse_decision(
 }
 
 /// Read all billing-lead decisions from a materialized ERP `TribleSet`.
-pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> DecisionsReport {
+pub fn decisions_for_space(space: &TribleSet, reader: &impl BlobStoreGet) -> DecisionsReport {
     let mut diagnostics = Vec::new();
     let decision_ids: Vec<Id> = find!(
         (d: Id),
@@ -1123,7 +1123,7 @@ pub fn decisions_for_space(space: &TribleSet, reader: &PileSnapshot) -> Decision
 /// Convenience reader for one `(subject, kind)` lead.
 pub fn lead_review(
     space: &TribleSet,
-    reader: &PileSnapshot,
+    reader: &impl BlobStoreGet,
     subject: Id,
     kind: LeadKind,
 ) -> LeadReview {

@@ -52,6 +52,8 @@ const TOOLS: &[Tool] = &[
     Tool { name: "erp_project_summary", description: "Read-only summary of a project's quotes, booked time entries (billable vs non-billable, drafted vs unbilled), unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — these facts alone do not establish client approval, delivery, an instruction to rebill, or an amount due; those require separate evidence), and draft-only customer invoices/credit notes with full provenance, overlap diagnostics, and exact EUR totals. Performs no writes.", input_schema: r#"{"type":"object","properties":{"project":{"type":"string"}},"required":["project"],"additionalProperties":false}"# },
     Tool { name: "erp_projects_list", description: "Read-only workspace overview of projects, unbilled billable hours, unbilled fixed quote lines (quoted fixed lines with no active uncredited draft, including Storno-released lines, offered for review only — client approval, delivery, rebilling instructions, and payment due require separate evidence), active drafts, credit notes, and workspace definite totals (excluding projects with open-world diagnostics, including merged overlapping drafts or credits, from definite sums). Performs no writes.", input_schema: r#"{"type":"object","properties":{"only_with_unbilled":{"type":"boolean","default":false},"customer_contains":{"type":"string"},"query":{"type":"string"}},"additionalProperties":false}"# },
     Tool { name: "erp_document_render", description: "Render a strictly read-only Markdown or Typst preview of one native quote, draft-only invoice, or draft-only credit note directly from committed pile facts, with explicit draft/superseded banners and full provenance. Performs no writes and never assigns an official document number.", input_schema: r#"{"type":"object","properties":{"document":{"type":"string"},"format":{"type":"string","enum":["markdown","typst"],"default":"markdown"}},"required":["document"],"additionalProperties":false}"# },
+    Tool { name: "erp_revolver_past_due", description: "Read-only: Revolver sales invoices (doctype 285) in this workspace's ERP records that show a positive recorded Offener Betrag (f_17) with a due date strictly before as_of, plus past-due invoices whose balance is not recorded. Each row shows the recorded balance, due date, payment allocations and whether they agree; both sides are Revolver's own records as observed when the source was read, so no row establishes that an invoice is unpaid, paid or settled. Forked or unknown rows are listed apart and never totalled. Each list returns at most limit rows (default 50, at most 200) and states how many were left out. Performs no writes.", input_schema: r#"{"type":"object","properties":{"as_of":{"type":"string","description":"YYYY-MM-DD, exclusive; compared only with due dates"},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":["as_of"],"additionalProperties":false}"# },
+    Tool { name: "erp_datev_reference", description: "Read-only: DATEV bookings imported into this workspace whose stored Belegfeld 1 equals reference exactly (no trimming, case folding or partial match; Belegfeld 2 and Buchungstext are not searched). Each booking is listed once per export that supplied it, with its source row count, Belegdatum, signed amount and currency as recorded (Haben negative, nothing converted), Skonto, accounts, BU-Schlüssel, texts, and the header of each export. Amounts are never added across bookings or exports, and no booking is read as payment, settlement or its absence. At most limit bookings (default 50, at most 200), earliest Belegdatum first, with the number left out stated. Performs no writes.", input_schema: r#"{"type":"object","properties":{"reference":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":["reference"],"additionalProperties":false}"# },
 ];
 
 #[derive(Deserialize)]
@@ -267,6 +269,23 @@ struct ProjectsListReq {
 fn default_markdown() -> DocumentFormat {
     DocumentFormat::Markdown
 }
+fn default_limit() -> usize {
+    50
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevolverPastDueReq {
+    as_of: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatevReferenceReq {
+    reference: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocumentRenderReq {
@@ -284,6 +303,13 @@ fn ids(values: &[String]) -> Result<Vec<Id>> {
 }
 fn month(value: &str) -> Result<Month> {
     Month::parse(value).map_err(invalid_arguments)
+}
+fn limit(value: usize) -> Result<()> {
+    if (1..=super::evidence::MAX_LIMIT).contains(&value) {
+        Ok(())
+    } else {
+        Err(invalid_arguments("limit must be between 1 and 200"))
+    }
 }
 fn emit(out: &mut Out<'_>, value: impl serde::Serialize) -> Result<()> {
     out.text(serde_json::to_string(&value)?)
@@ -515,6 +541,20 @@ impl Faculty for Erp {
                 let a: DocumentRenderReq = decode_arguments(arguments)?;
                 emit(out, self.billing.render_document(id(&a.document)?, a.format)?)
             }
+            "erp_revolver_past_due" => {
+                let a: RevolverPastDueReq = decode_arguments(arguments)?;
+                limit(a.limit)?;
+                crate::revolver::billing_list::parse_as_of(&a.as_of).map_err(invalid_arguments)?;
+                emit(out, self.operations.revolver_past_due(&a.as_of, a.limit)?)
+            }
+            "erp_datev_reference" => {
+                let a: DatevReferenceReq = decode_arguments(arguments)?;
+                limit(a.limit)?;
+                if a.reference.is_empty() {
+                    return Err(invalid_arguments("reference must not be empty"));
+                }
+                emit(out, self.operations.datev_reference(&a.reference, a.limit)?)
+            }
             _ => bail!("unknown ERP tool {name:?}"),
         }
     }
@@ -567,7 +607,7 @@ mod tests {
             Storage::shared_local("/not/a/pile".into(), Some("/not/a/key".into()))
                 .with_collections(Default::default()),
         );
-        assert_eq!(adapter.tools().len(), 16);
+        assert_eq!(adapter.tools().len(), 18);
         let mut discard = |_| Ok(());
         let mut out = Out::new(&mut discard);
         for (tool, body) in [
@@ -581,6 +621,8 @@ mod tests {
                 "erp_document_render",
                 br#"{"document":"00000000000000000000000000000001"}"#.as_slice(),
             ),
+            ("erp_revolver_past_due", br#"{"as_of":"2026-08-13"}"#.as_slice()),
+            ("erp_datev_reference", br#"{"reference":"RE-1"}"#.as_slice()),
         ] {
             let error = adapter
                 .call(tool, Bytes::from(body.to_vec()), &mut out)
@@ -601,6 +643,20 @@ mod tests {
             .unwrap_err()
             .downcast_ref::<faculties::mcp::InvalidArguments>()
             .is_some());
+        for (tool, args) in [
+            ("erp_revolver_past_due", br#"{"as_of":"2026-02-30"}"#.as_slice()),
+            ("erp_revolver_past_due", br#"{"as_of":"2026-08-13","limit":0}"#.as_slice()),
+            ("erp_revolver_past_due", br#"{"as_of":"2026-08-13","limit":201}"#.as_slice()),
+            ("erp_datev_reference", br#"{"reference":""}"#.as_slice()),
+            ("erp_datev_reference", br#"{"reference":"RE-1","limit":0}"#.as_slice()),
+            ("erp_datev_reference", br#"{"reference":"RE-1","amount":"1"}"#.as_slice()),
+        ] {
+            assert!(adapter
+                .call(tool, Bytes::from(args.to_vec()), &mut out)
+                .unwrap_err()
+                .downcast_ref::<faculties::mcp::InvalidArguments>()
+                .is_some(), "{tool} {}", String::from_utf8_lossy(args));
+        }
         for args in [
             br#"{"month":"2026-09","unexpected":true}"#.as_slice(),
             br#"{"month":"2026-09","month":"2026-08"}"#.as_slice(),

@@ -4300,7 +4300,7 @@ pub fn declare_group(
 }
 
 pub fn read_text(
-    reader: &triblespace::core::repo::pile::PileSnapshot,
+    reader: &impl triblespace::core::repo::BlobStoreGet,
     handle: TextHandle,
 ) -> Result<String> {
     use anybytes::View;
