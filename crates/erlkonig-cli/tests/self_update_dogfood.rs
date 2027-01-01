@@ -1034,3 +1034,443 @@ fn ephemeral_port_self_update_and_rollback_discovers_live_endpoint() {
         "clean Runtime::finish must remove mcp.url"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Real `systemd --user` service-manager trial (`--systemd-user-unit`).
+//
+// Opt-in with ERLKONIG_SYSTEMD_USER_TRIAL=1, because it talks to the caller's
+// real user manager: it writes ONE uniquely named throwaway unit file under
+// `$XDG_RUNTIME_DIR/systemd/user/`, runs `systemctl --user daemon-reload`, and
+// controls only that unit, whose ExecStart is the disposable fixture below
+// (temporary HOME, data dir, pile, test keys and free loopback port). The unit
+// copies the production owner's shape (Type=simple, Restart=on-failure,
+// KillSignal=SIGUSR1). A transient `systemd-run` unit cannot stand in for it:
+// once stopped it is garbage-collected and `systemctl --user start` answers
+// "Unit ... not found", while the controller stops and then starts the unit.
+// ---------------------------------------------------------------------------
+
+fn trial_enabled(name: &str) -> bool {
+    if std::env::var("ERLKONIG_SYSTEMD_USER_TRIAL").as_deref() == Ok("1") {
+        eprintln!("SYSTEMD_USER_TRIAL_RUNNING {name}");
+        true
+    } else {
+        eprintln!("SYSTEMD_USER_TRIAL_SKIPPED {name}: set ERLKONIG_SYSTEMD_USER_TRIAL=1");
+        false
+    }
+}
+
+fn systemctl_user(args: &[&str]) -> Output {
+    Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run systemctl --user")
+}
+
+fn unit_props(unit: &str) -> std::collections::BTreeMap<String, String> {
+    let out = systemctl_user(&[
+        "show",
+        "--property=ActiveState,SubState,MainPID,NRestarts,ControlGroup,Result,LoadState",
+        "--",
+        unit,
+    ]);
+    assert!(out.status.success(), "systemctl show {unit}: {:?}", out);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// Every live process whose executable lies inside the fixture directory.
+fn fixture_processes(root: &Path) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
+            let exe = exe.to_string_lossy().into_owned();
+            if exe.starts_with(&*root.to_string_lossy()) {
+                found.push((pid, exe));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Removes the throwaway unit: stop, reset-failed, delete its file, reload.
+struct TrialUnitGuard {
+    unit: String,
+    file: PathBuf,
+}
+
+impl Drop for TrialUnitGuard {
+    fn drop(&mut self) {
+        let _ = systemctl_user(&["stop", "--", &self.unit]);
+        let _ = systemctl_user(&["reset-failed", "--", &self.unit]);
+        let _ = fs::remove_file(&self.file);
+        let _ = systemctl_user(&["daemon-reload"]);
+        eprintln!("trial unit {} removed", self.unit);
+    }
+}
+
+fn systemd_user_failed_candidate_trial(label: &str, restart_sec: Option<&str>) {
+    let real_erlkonig = PathBuf::from(env!("CARGO_BIN_EXE_erlkonig"));
+    let runtime_dir = PathBuf::from(
+        std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR for the user manager"),
+    );
+    let unit_dir = runtime_dir.join("systemd/user");
+    fs::create_dir_all(&unit_dir).unwrap();
+
+    let tmp = TempDirGuard::new(&format!("erlkonig-su-systemd-{label}"));
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let data_dir = tmp.path().join("data");
+    let state_dir = data_dir.join("self-update");
+    let custody_dir = home.join(".local/share/triblespace/custody");
+    fs::create_dir_all(&custody_dir).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    ensure_private_dir(&data_dir).unwrap();
+
+    let port = pick_free_port();
+    let url = format!("http://127.0.0.1:{port}/");
+    let bootstrap = Bootstrap::new(&custody_dir);
+    init::prepare(&bootstrap).expect("prepare isolated disposable pile & key");
+    {
+        let mut store = NodeStore::open_node(&bootstrap.pile, &bootstrap.key)
+            .expect("open disposable NodeStore");
+        let view = store.config().expect("read initial config");
+        let settings = NodeSettings {
+            mcp_port: port,
+            maintenance_enabled: false,
+            relays: Some(BTreeSet::new()),
+            mesh_seeds: BTreeSet::new(),
+        };
+        store
+            .put_settings(&view, &settings)
+            .expect("save offline settings");
+        let view2 = store.config().expect("read updated config");
+        store
+            .create_workspace(&view2, "SystemdTrial")
+            .expect("create SystemdTrial workspace");
+        store.close().expect("close disposable NodeStore");
+    }
+
+    let installed = tmp.path().join("installed.bundle");
+    let v1_ref = tmp.path().join("v1-ref.bundle");
+    let v2_bad = tmp.path().join("v2-bad.bundle");
+    build_bundle(&installed, Some(&real_erlkonig), "0.1.0-systemd");
+    build_bundle(&v1_ref, Some(&real_erlkonig), "0.1.0-systemd");
+    build_bundle(&v2_bad, None, "0.2.0-systemd-bad");
+    let v1_blake3 = hex_encode(&hash_artifact_tree(&v1_ref).unwrap());
+    let bad_blake3 = hex_encode(&hash_artifact_tree(&v2_bad).unwrap());
+
+    let seed = tmp.path().join("trusted.seed");
+    fs::write(&seed, "44".repeat(32)).unwrap();
+    let bad_manifest = tmp.path().join("v2-bad.manifest.toml");
+    run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "update",
+            "sign",
+            "--artifact",
+            v2_bad.to_str().unwrap(),
+            "--version",
+            "0.2.0-systemd-bad",
+            "--entrypoint",
+            "bin/erlkonig",
+            "--seed-file",
+            seed.to_str().unwrap(),
+            "--out",
+            bad_manifest.to_str().unwrap(),
+        ],
+    );
+    let trusted_pub_hex = UpdateManifest::parse_toml(&fs::read_to_string(&bad_manifest).unwrap())
+        .unwrap()
+        .public_key;
+
+    // The throwaway unit, shaped like the production owner unit.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let unit = format!(
+        "erlkonig-su-trial-{label}-{}-{nanos}.service",
+        std::process::id()
+    );
+    let unit_file = unit_dir.join(&unit);
+    let restart_line = restart_sec
+        .map(|s| format!("RestartSec={s}\n"))
+        .unwrap_or_default();
+    fs::write(
+        &unit_file,
+        format!(
+            "# Throwaway fixture of erlkonig-cli self_update_dogfood ({label}); removed by the test.\n\
+             [Unit]\nDescription=erlkonig self-update systemd trial {label} (disposable fixture)\n\
+             [Service]\nType=simple\n\
+             ExecStart=/usr/bin/env -i HOME={home} XDG_DATA_HOME={xdg} PATH=/usr/bin:/bin {exe} serve --data-dir {data}\n\
+             Restart=on-failure\n{restart_line}KillSignal=SIGUSR1\nTimeoutStopSec=60\nMemoryMax=4G\n",
+            home = home.display(),
+            xdg = xdg.display(),
+            exe = installed.join("bin/erlkonig").display(),
+            data = data_dir.display(),
+        ),
+    )
+    .unwrap();
+    let _unit_guard = TrialUnitGuard {
+        unit: unit.clone(),
+        file: unit_file.clone(),
+    };
+    assert!(systemctl_user(&["daemon-reload"]).status.success());
+    let start = systemctl_user(&["start", "--", &unit]);
+    assert!(start.status.success(), "start trial unit: {start:?}");
+
+    let before = wait_owner_ready(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &data_dir,
+        &url,
+        Duration::from_secs(60),
+    );
+    let node_id = before["node_id"].as_str().unwrap().to_owned();
+    let props0 = unit_props(&unit);
+    let v1_pid: u32 = props0["MainPID"].parse().unwrap();
+    assert_eq!(before["owner_pid"].as_u64(), Some(v1_pid as u64));
+    eprintln!("{label}: v1 owner MainPID={v1_pid} props={props0:?}");
+
+    let pre_title = format!("Written before the failed systemd update ({label})");
+    run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "call",
+            "goals_add",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--url",
+            &url,
+            "--workspace",
+            "SystemdTrial",
+            "--json",
+            &format!(r#"{{"title":"{pre_title}"}}"#),
+        ],
+    );
+
+    let apply_args = |manifest: &Path| -> Vec<String> {
+        [
+            "300",
+            real_erlkonig.to_str().unwrap(),
+            "update",
+            "apply",
+            "--installed",
+            installed.to_str().unwrap(),
+            "--old-entrypoint",
+            "bin/erlkonig",
+            "--artifact",
+            v2_bad.to_str().unwrap(),
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--trust-key",
+            &trusted_pub_hex,
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--url",
+            &url,
+            "--systemd-user-unit",
+            &unit,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    };
+    let t0 = Instant::now();
+    let apply = Command::new("timeout")
+        .args(apply_args(&bad_manifest))
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run update apply");
+    let apply_secs = t0.elapsed().as_secs_f64();
+    let apply_err = String::from_utf8_lossy(&apply.stderr).into_owned();
+    let props1 = unit_props(&unit);
+    let procs1 = fixture_processes(tmp.path());
+    eprintln!(
+        "{label}: apply exit={:?} after {apply_secs:.1}s\nstdout: {}\nstderr: {apply_err}\nunit after apply: {props1:?}\nfixture processes: {procs1:?}",
+        apply.status.code(),
+        String::from_utf8_lossy(&apply.stdout)
+    );
+
+    assert_ne!(
+        apply.status.code(),
+        Some(124),
+        "update apply hung until timeout(1)"
+    );
+    assert!(
+        !apply.status.success(),
+        "failed candidate must not report success"
+    );
+    assert!(
+        apply_err.contains("rolled back cleanly"),
+        "expected automatic rollback, got: {apply_err}"
+    );
+
+    // Exact old executable restored on disk.
+    assert_eq!(
+        hex_encode(&hash_artifact_tree(&installed).unwrap()),
+        v1_blake3
+    );
+    assert_ne!(v1_blake3, bad_blake3);
+    assert_eq!(
+        fs::read_to_string(installed.join("Resources/version.txt")).unwrap(),
+        "0.1.0-systemd"
+    );
+
+    // The unit runs the restored v1 bytes and nothing else runs from the fixture.
+    assert_eq!(
+        props1["ActiveState"], "active",
+        "unit after rollback: {props1:?}"
+    );
+    let restored_pid: u32 = props1["MainPID"].parse().unwrap();
+    assert!(restored_pid > 1 && restored_pid != v1_pid);
+    let exe = fs::read_link(format!("/proc/{restored_pid}/exe")).unwrap();
+    assert_eq!(
+        exe,
+        installed.join("bin/erlkonig"),
+        "restored owner must run the installed path"
+    );
+    assert_eq!(
+        fs::read(format!("/proc/{restored_pid}/exe")).unwrap(),
+        fs::read(&real_erlkonig).unwrap(),
+        "restored owner must execute the exact old bytes"
+    );
+    let cg_procs = fs::read_to_string(format!(
+        "/sys/fs/cgroup{}/cgroup.procs",
+        props1["ControlGroup"]
+    ))
+    .unwrap();
+    assert_eq!(
+        cg_procs.split_whitespace().collect::<Vec<_>>(),
+        vec![restored_pid.to_string()],
+        "unit cgroup must hold exactly the restored owner"
+    );
+    assert_eq!(
+        procs1,
+        vec![(
+            restored_pid,
+            installed
+                .join("bin/erlkonig")
+                .to_string_lossy()
+                .into_owned()
+        )],
+        "exactly one fixture process may run"
+    );
+
+    // Responsive, same identity, and stable past the unit's restart interval.
+    let after = wait_owner_ready(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &data_dir,
+        &url,
+        Duration::from_secs(30),
+    );
+    assert_eq!(after["owner_pid"].as_u64(), Some(restored_pid as u64));
+    assert_eq!(after["node_id"].as_str(), Some(node_id.as_str()));
+    let restarts1 = props1["NRestarts"].clone();
+    thread::sleep(Duration::from_secs(13));
+    let props2 = unit_props(&unit);
+    assert_eq!(props2["ActiveState"], "active", "{props2:?}");
+    assert_eq!(
+        props2["MainPID"],
+        restored_pid.to_string(),
+        "owner must stay put: {props2:?}"
+    );
+    assert_eq!(
+        props2["NRestarts"], restarts1,
+        "no further restarts after rollback: {props2:?}"
+    );
+
+    // Previous data readable, new writes accepted.
+    let goals = run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "call",
+            "goals_list",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--url",
+            &url,
+            "--workspace",
+            "SystemdTrial",
+        ],
+    );
+    assert!(
+        goals.contains(&pre_title),
+        "pre-update Goal must be readable: {goals}"
+    );
+    run_ok(
+        &real_erlkonig,
+        &home,
+        &xdg,
+        &[
+            "call",
+            "goals_add",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--url",
+            &url,
+            "--workspace",
+            "SystemdTrial",
+            "--json",
+            &format!(r#"{{"title":"Written after the systemd rollback ({label})"}}"#),
+        ],
+    );
+
+    // Journal cleared, bad digest rejected, and a retry leaves the owner alone.
+    assert!(!state_dir.join("pending-handover.toml").exists());
+    let rejected = fs::read_to_string(state_dir.join("rejected-updates.toml")).unwrap();
+    assert!(rejected.contains(&bad_blake3), "{rejected}");
+    let retry = Command::new("timeout")
+        .args(apply_args(&bad_manifest))
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!retry.status.success());
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("rejected"));
+    assert_eq!(unit_props(&unit)["MainPID"], restored_pid.to_string());
+
+    // Clean stop through the service manager (KillSignal=SIGUSR1).
+    assert!(systemctl_user(&["stop", "--", &unit]).status.success());
+    let props3 = unit_props(&unit);
+    assert_eq!(props3["ActiveState"], "inactive", "{props3:?}");
+    assert!(fixture_processes(tmp.path()).is_empty());
+    eprintln!("SYSTEMD_USER_TRIAL_PASSED {label} apply_secs={apply_secs:.1}");
+}
+
+#[test]
+fn systemd_user_unit_rollback_with_production_restart_interval() {
+    if trial_enabled("production_restart_interval") {
+        systemd_user_failed_candidate_trial("prod10s", Some("10s"));
+    }
+}
+
+#[test]
+fn systemd_user_unit_rollback_with_default_restart_interval() {
+    if trial_enabled("default_restart_interval") {
+        systemd_user_failed_candidate_trial("default", None);
+    }
+}

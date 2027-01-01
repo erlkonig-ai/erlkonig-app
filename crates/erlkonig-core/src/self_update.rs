@@ -2249,6 +2249,16 @@ impl OwnerController for SystemdUserOwnerController {
     }
 
     fn start_owner(&self, _installed_entrypoint: &Path) -> Result<u32> {
+        // A deliberate start by the updater, not a crash loop. A candidate that
+        // crash-looped under Restart=on-failure can leave the unit `failed` with its
+        // start rate limit hit (StartLimitBurst, 5 in 10 s by default), and systemd
+        // then refuses the rollback's start with "Start request repeated too
+        // quickly", leaving the machine with no owner. reset-failed clears both; it is
+        // issued only for a failed unit, because on a cleanly stopped one the manager
+        // may already have unloaded it and answers "Unit ... not loaded".
+        if self.query_unit()?.0 == "failed" {
+            self.run_systemctl_action("reset-failed")?;
+        }
         self.run_systemctl_action("start")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -4661,7 +4671,18 @@ if [ "$2" = "stop" ]; then
     echo "inactive 0" > "$STATE"
     exit 0
 fi
+if [ "$2" = "reset-failed" ]; then
+    read -r ST PID < "$STATE"
+    # Real systemd: a cleanly stopped unit may already be unloaded.
+    if [ "$ST" != "failed" ]; then echo "Unit not loaded." >&2; exit 1; fi
+    rm -f "$STATE.limit"
+    exit 0
+fi
 if [ "$2" = "start" ]; then
+    if [ -e "$STATE.limit" ]; then
+        echo "Start request repeated too quickly" >&2
+        exit 1
+    fi
     /bin/sleep 30 >/dev/null 2>&1 &
     NEWPID=$!
     echo "active $NEWPID" > "$STATE"
@@ -4699,6 +4720,23 @@ exit 1
         assert!(!ctl.is_pid_alive(started_pid));
         ctl.stop_if_active(started_pid, Duration::from_secs(2)).unwrap();
         assert_eq!(fs::read_to_string(&state_file).unwrap().trim(), "inactive 0");
+
+        // A candidate that crash-looped under Restart=on-failure leaves the unit failed
+        // with its start rate limit hit; the rollback's start must still succeed.
+        fs::write(&state_file, "failed 0\n").unwrap();
+        fs::write(state_file.with_extension("state.limit"), "").unwrap();
+        let restored_pid = ctl.start_owner(Path::new("/unused")).unwrap();
+        assert!(ctl.is_pid_alive(restored_pid));
+        let log = fs::read_to_string(&log_file).unwrap();
+        let last_reset = log
+            .rfind("--user reset-failed -- erlkonig-test.service")
+            .unwrap();
+        let last_start = log.rfind("--user start -- erlkonig-test.service").unwrap();
+        assert!(
+            last_reset < last_start,
+            "reset-failed must precede start:\n{log}"
+        );
+        let _ = unsafe { libc::kill(restored_pid as libc::pid_t, libc::SIGTERM) };
 
         // Backward compatibility: an older pending-handover.toml without allow_placement_failed parses cleanly.
         let legacy_toml = r#"
