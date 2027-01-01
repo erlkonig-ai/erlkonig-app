@@ -96,6 +96,10 @@ class GitSources(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not a revision pin"):
             release_inputs.validate_git_sources(
                 {"git_patches": pins}, synthetic_lock(f"https://github.com/fixture/a?branch=main#{GIT_A}"))
+        for suffix in ("", "?rev=" + GIT_B):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "not a revision pin"):
+                release_inputs.validate_git_sources(
+                    {"git_patches": pins[:1]}, synthetic_lock(f"https://github.com/fixture/a{suffix}#{GIT_A}"))
 
     def test_release_validation_refuses_unpinned_lock_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +185,12 @@ class DevelopmentFetch(unittest.TestCase):
             def fetch():
                 (app / "ci/source-inputs.json").write_text(json.dumps(manifest))
                 return fixture.run(app)
+            locked = f"https://github.com/fixture/input.git?rev={fixture.commit}#{fixture.commit}"
+            extra = f"https://github.com/fixture/other?rev={GIT_B}#{GIT_B}"
+            (app / "Cargo.lock").write_text(synthetic_lock(locked, extra).replace("source = ", "source="))
+            self.assertIn("without a verified source pin", fetch().stderr)
+            self.assertEqual(list(app.parent.iterdir()), [app])
+            (app / "Cargo.lock").write_text(synthetic_lock(locked))
             manifest["siblings"][-1]["tree"] = "0" * 40
             result = fetch()
             self.assertNotEqual(result.returncode, 0)

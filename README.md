@@ -1,7 +1,16 @@
 # Erlkonig
 
 Erlkonig includes the Faculty catalog, workspace-scoped ERP tools, and the
-Revolver importer. From a clean checkout in an empty parent directory,
+Revolver importer.
+
+**Build status (1 January 2027).** The public source pins do not reproduce
+the current lockfile. The pinned `soma-client` 0.1.0 also lacks the camera
+and motion APIs used by the app's dependencies. The embedded Mini workspace
+patch needs updating for the current manifests. Run
+`python3 scripts/accept/source-inputs.py` to check the retained inputs.
+Fetching sources alone does not establish that they build.
+
+From a clean checkout in an empty parent directory with Python 3.11 or newer,
 fetch the pinned public source dependencies with
 `python3 scripts/ci/release_inputs.py --app "$PWD" --fetch-development-sources`.
 Install the formatter's compilation target with

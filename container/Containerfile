@@ -5,8 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake python3 &
 COPY ci/source-inputs.json ci/source-inputs.json
 COPY ci/overlays ci/overlays
 COPY scripts/ci/release_inputs.py scripts/ci/soma_input.py scripts/ci/
+COPY Cargo.lock ./
 RUN python3 scripts/ci/release_inputs.py --app /build/erlkonig --fetch-development-sources
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml rust-toolchain.toml ./
 COPY crates crates
 COPY scripts/accept/fixture.rs scripts/accept/fixture.rs
 COPY scripts/linux/render-icons.rs scripts/linux/render-icons.rs

@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 import soma_input
 
@@ -52,11 +53,14 @@ def validate_sources(inputs, *, embedded_mini=False):
 def lock_git_sources(lock_text):
     """Every Git source a Cargo.lock resolves, as (repository URL, commit)."""
     found = set()
-    for url in re.findall(r'^source = "git\+([^"]*)"$', lock_text, re.M):
-        match = re.fullmatch(r'(https://[^?#]+?)(?:\.git)?(?:\?rev=[0-9a-f]+)?#([0-9a-f]{40})', url)
-        if not match:
-            raise ValueError('Git dependency in Cargo.lock is not a revision pin: ' + url)
-        found.add((match[1], match[2]))
+    for package in tomllib.loads(lock_text)['package']:
+        source = package.get('source', '')
+        if not source.startswith('git+'):
+            continue
+        match = re.fullmatch(r'git\+(https://[^?#]+?)(?:\.git)?\?rev=([0-9a-f]{1,40})#([0-9a-f]{40})', source)
+        if not match or not match[3].startswith(match[2]):
+            raise ValueError('Git dependency in Cargo.lock is not a revision pin: ' + package['name'])
+        found.add((match[1], match[3]))
     return found
 
 
@@ -133,6 +137,8 @@ def main():
             directory = args.app / ('ci/embedded-mini' if args.embedded_mini else 'ci')
             inputs = json.loads((directory / 'source-inputs.json').read_text())
             validate_sources(inputs, embedded_mini=args.embedded_mini)
+            if not args.embedded_mini:
+                validate_git_sources(inputs, (args.app / 'Cargo.lock').read_text())
         else:
             inputs = validate(args.app, args.site, args.tag)
         if args.fetch_siblings or args.fetch_development_sources:
