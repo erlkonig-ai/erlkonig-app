@@ -1344,8 +1344,9 @@ positive Offener Betrag (f_17) and a due date (f_25) strictly before as_of, plus
 whose f_17 is not recorded. The balance and the payment allocations compared with it are both \
 Revolver's own records as observed when the source was read, so a row shows what Revolver \
 recorded: it never establishes that an invoice is unpaid, paid or settled. Forked or unknown rows \
-are listed apart and never totalled. No source_observed stamp means this workspace holds no \
-Revolver observation.";
+are listed apart and never totalled. source_observed_* are the earliest and latest stamps on the \
+observations read; a legacy observation recorded without a stamp is still read and listed but adds \
+no stamp, so absent stamps do not show that the workspace holds no Revolver records.";
 
 /// The past-due list of one Revolver source, bounded for a hosted caller.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -3730,5 +3731,39 @@ mod tests {
         assert_eq!(empty["total"]["rows"], 0);
         storage.close().unwrap();
         assert_eq!(fs::read(&f.pile).unwrap(), before, "reads write nothing");
+    }
+
+    /// A legacy observation recorded without a stamp is still a head: its
+    /// invoices are read and listed, while source_observed_* stay absent.
+    /// So an absent stamp never means the workspace holds no Revolver records.
+    #[test]
+    fn unstamped_legacy_heads_are_listed_without_an_observed_stamp() {
+        use super::super::IntervalValue;
+        use super::super::schema::KIND_SNAPSHOT;
+        let f = fixture();
+        let snap = read_snapshot(&f.pile, Some(&f.key), f.collection).unwrap();
+        let stamped = past_due(&snap.facts, &snap.reader, "2026-08-13", 50).unwrap();
+        assert!(stamped.source_observed_latest.is_some());
+        let mut stamps = TribleSet::new();
+        for (snapshot, at) in find!(
+            (snapshot: Id, at: IntervalValue),
+            pattern!(&snap.facts, [{ ?snapshot @ metadata::tag: &KIND_SNAPSHOT, metadata::created_at: ?at }])
+        ) {
+            stamps += entity! { ExclusiveId::force_ref(&snapshot) @ metadata::created_at: at };
+        }
+        assert!(!stamps.is_empty(), "the fixture's snapshots carry stamps to remove");
+        let legacy = snap.facts.difference(&stamps);
+        assert!(!exists!(pattern!(&legacy, [{ _?s @ metadata::tag: &KIND_SNAPSHOT, metadata::created_at: _?at }])));
+        let unstamped = past_due(&legacy, &snap.reader, "2026-08-13", 50).unwrap();
+        assert_eq!(unstamped.source_observed_earliest, None);
+        assert_eq!(unstamped.source_observed_latest, None);
+        let numbers = |rows: &[PastDueRow]| -> Vec<String> {
+            rows.iter().map(|r| r.invoice.observations[0].number.join("|")).collect()
+        };
+        assert_eq!(numbers(&unstamped.definite), ["RE-701", "RE-704"], "records without stamps are still read");
+        assert_eq!(unstamped.definite, stamped.definite);
+        assert_eq!(unstamped.total, stamped.total);
+        assert!(!unstamped.scope.contains("holds no Revolver observation"));
+        assert!(unstamped.scope.contains("absent stamps do not show that the workspace holds no Revolver records"));
     }
 }
