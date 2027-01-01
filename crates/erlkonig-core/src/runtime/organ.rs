@@ -10,15 +10,20 @@
 //!
 //! Microphone sessions (Soma's capture records in unit samples) are handed to
 //! room hearing as [`MicSession`]s, record by record, in the bytes Soma's HTTP
-//! capture serves. Other senses are read to their end and not kept: nothing
-//! in the owner consumes a camera stream from the organ yet.
+//! capture serves, with the body's speaker changes ([`soma_client::speaker`])
+//! forwarded in order between them. Each stream is numbered when it is
+//! accepted, across reconnects, and one microphone session is current: a newer
+//! one cancels the older stream (even a stalled one), and an older one that
+//! finishes its hello late is refused. Other senses are read to their end and
+//! not kept: nothing in the owner consumes a camera stream from the organ yet.
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, bail, ensure};
-use faculties::hear::room::live::MicSession;
+use faculties::hear::room::live::{MicRecord, MicSession};
 use framed_stream::{Frame, FramedReader, UNIT_SAMPLES};
 use iroh::endpoint::{Connection, RecvStream};
 use iroh_base::EndpointId;
@@ -37,6 +42,10 @@ const MIC_BACKLOG: usize = 128;
 pub struct OrganIntake {
     senders: Arc<Vec<EndpointId>>,
     mic: mpsc::Sender<MicSession>,
+    /// The order the next accepted stream gets, across reconnects.
+    next_order: Arc<AtomicU64>,
+    /// The current microphone session: its order and how to cancel its stream.
+    current_mic: Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>,
 }
 
 impl OrganIntake {
@@ -45,7 +54,23 @@ impl OrganIntake {
         Ok(Self {
             senders: Arc::new(senders),
             mic,
+            next_order: Arc::default(),
+            current_mic: Arc::default(),
         })
+    }
+
+    /// Make the stream numbered `order` the current microphone session,
+    /// cancelling the one before it, unless a newer one already is.
+    fn claim_mic(&self, order: u64, cancel: tokio::sync::watch::Sender<bool>) -> bool {
+        let mut current = self.current_mic.lock().unwrap();
+        if let Some((current_order, previous)) = current.as_ref() {
+            if *current_order > order {
+                return false;
+            }
+            let _ = previous.send(true);
+        }
+        *current = Some((order, cancel));
+        true
     }
 
     /// The protocol the node's endpoint serves for this intake.
@@ -78,7 +103,10 @@ async fn serve(connection: Connection, intake: OrganIntake) {
     loop {
         match connection.accept_uni().await {
             Ok(stream) => {
-                tokio::spawn(session(stream, peer, intake.mic.clone()));
+                // Numbered now, before any of its bytes are read: "newer"
+                // means accepted later, whichever finishes its hello first.
+                let order = intake.next_order.fetch_add(1, Ordering::AcqRel);
+                tokio::spawn(session(stream, peer, order, intake.clone()));
             }
             Err(error) => {
                 eprintln!("organ: {peer}: sender gone: {error}");
@@ -90,11 +118,21 @@ async fn serve(connection: Connection, intake: OrganIntake) {
 
 /// One sense session. The async stream feeds a blocking reader through a
 /// channel: the framed reader is synchronous by design.
-async fn session(mut stream: RecvStream, peer: EndpointId, mic: mpsc::Sender<MicSession>) {
+async fn session(mut stream: RecvStream, peer: EndpointId, order: u64, intake: OrganIntake) {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
     let pump = tokio::spawn(async move {
         loop {
-            match stream.read_chunk(64 * 1024).await {
+            let chunk = tokio::select! {
+                chunk = stream.read_chunk(64 * 1024) => chunk,
+                _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                    // Replaced by a newer session: stop reading, and ask the
+                    // sender to stop sending.
+                    let _ = stream.stop(0u32.into());
+                    return;
+                }
+            };
+            match chunk {
                 Ok(Some(chunk)) => {
                     if tx.send(chunk.to_vec()).await.is_err() {
                         return;
@@ -109,8 +147,10 @@ async fn session(mut stream: RecvStream, peer: EndpointId, mic: mpsc::Sender<Mic
         }
     });
     let sender = peer.to_string();
-    let outcome =
-        tokio::task::spawn_blocking(move || read_session(ChunkReader::new(rx), sender, &mic)).await;
+    let outcome = tokio::task::spawn_blocking(move || {
+        read_session(ChunkReader::new(rx), sender, order, &intake, cancel)
+    })
+    .await;
     pump.abort();
     match outcome {
         Ok(Ok(summary)) => eprintln!("organ: {peer}: {summary}"),
@@ -123,7 +163,9 @@ async fn session(mut stream: RecvStream, peer: EndpointId, mic: mpsc::Sender<Mic
 fn read_session(
     mut reader: impl Read,
     sender: String,
-    mic: &mpsc::Sender<MicSession>,
+    order: u64,
+    intake: &OrganIntake,
+    cancel: tokio::sync::watch::Sender<bool>,
 ) -> Result<String> {
     let label = read_hello(&mut reader)?;
     let mut frames = FramedReader::open(reader)?;
@@ -134,28 +176,43 @@ fn read_session(
             "a microphone stream in unit {:?}",
             frames.unit()
         );
+        ensure!(
+            intake.claim_mic(order, cancel),
+            "microphone session {order} is older than the current one"
+        );
         let (records, session_records) = mpsc::sync_channel(MIC_BACKLOG);
-        mic.send(MicSession {
-            sender,
-            records: session_records,
-        })
-        .map_err(|_| anyhow::anyhow!("room hearing is not listening"))?;
-        let mut count = 0u64;
+        intake
+            .mic
+            .send(MicSession {
+                sender,
+                order,
+                records: session_records,
+            })
+            .map_err(|_| anyhow::anyhow!("room hearing is not listening"))?;
+        let (mut count, mut changes) = (0u64, 0u64);
         loop {
             match frames.next_frame()? {
                 Frame::Record(record) => {
-                    ensure!(
-                        record.extent == soma_client::FRAME_SAMPLES as u64
-                            && record.payload.len() == soma_client::RECORD_BYTES,
-                        "a microphone record must be one Soma capture frame"
-                    );
-                    if records.send(record.payload).is_err() {
+                    let forwarded = if record.content_type() == soma_client::speaker::CONTENT_TYPE {
+                        changes += 1;
+                        MicRecord::Speaker(soma_client::speaker::decode(&record.payload)?)
+                    } else {
+                        ensure!(
+                            record.extent == soma_client::FRAME_SAMPLES as u64
+                                && record.payload.len() == soma_client::RECORD_BYTES,
+                            "a microphone record must be one Soma capture frame"
+                        );
+                        count += 1;
+                        MicRecord::Capture(record.payload)
+                    };
+                    if records.send(forwarded).is_err() {
                         bail!("room hearing stopped reading {label}");
                     }
-                    count += 1;
                 }
                 Frame::End(status) => {
-                    return Ok(format!("{label}: {count} microphone records, {status:?}"));
+                    return Ok(format!(
+                        "{label}: {count} microphone records, {changes} speaker changes, {status:?}"
+                    ));
                 }
                 _ => {}
             }
@@ -251,6 +308,18 @@ mod tests {
         out
     }
 
+    fn intake() -> (OrganIntake, mpsc::Receiver<MicSession>) {
+        let (mic, sessions) = mpsc::channel();
+        let robot = iroh::MlDsa44SecretKey::from_seed(&[5; 32])
+            .unwrap()
+            .endpoint_id();
+        (OrganIntake::new(vec![robot], mic).unwrap(), sessions)
+    }
+
+    fn cancel() -> tokio::sync::watch::Sender<bool> {
+        tokio::sync::watch::channel(false).0
+    }
+
     fn capture(frame: u64) -> Vec<u8> {
         soma_client::encode_record(
             frame,
@@ -268,28 +337,35 @@ mod tests {
             UNIT_SAMPLES,
             &records,
         );
-        let (mic, sessions) = mpsc::channel();
-        let summary = read_session(&bytes[..], "robot".into(), &mic).unwrap();
+        let (intake, sessions) = intake();
+        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
         assert!(summary.contains("3 microphone records"), "{summary}");
         let session = sessions.try_recv().unwrap();
         assert_eq!(session.sender, "robot");
         let got: Vec<_> = session.records.try_iter().collect();
-        assert_eq!(got, records);
+        assert_eq!(
+            got,
+            records
+                .into_iter()
+                .map(MicRecord::Capture)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn a_session_that_is_not_the_protocol_is_refused() {
-        let (mic, sessions) = mpsc::channel();
-        assert!(read_session(&b"hello there\n"[..], "robot".into(), &mic).is_err());
+        let (intake, sessions) = intake();
+        let read = |bytes: &[u8]| read_session(bytes, "robot".into(), 0, &intake, cancel());
+        assert!(read(&b"hello there\n"[..]).is_err());
         let bad_label = stream_bytes("soma mic", soma_client::CONTENT_TYPE, UNIT_SAMPLES, &[]);
-        assert!(read_session(&bad_label[..], "robot".into(), &mic).is_err());
+        assert!(read(&bad_label[..]).is_err());
         let wrong_size = stream_bytes(
             "soma-mic",
             soma_client::CONTENT_TYPE,
             UNIT_SAMPLES,
             &[vec![0u8; 10]],
         );
-        assert!(read_session(&wrong_size[..], "robot".into(), &mic).is_err());
+        assert!(read(&wrong_size[..]).is_err());
         assert!(
             sessions
                 .try_iter()
@@ -299,15 +375,65 @@ mod tests {
 
     #[test]
     fn a_sense_without_a_consumer_is_read_to_its_end_and_not_kept() {
-        let (mic, sessions) = mpsc::channel();
+        let (intake, sessions) = intake();
         let bytes = stream_bytes(
             "soma-camera",
             soma_client::camera::CONTENT_TYPE,
             framed_stream::UNIT_FRAMES,
             &[vec![1, 2, 3]],
         );
-        let summary = read_session(&bytes[..], "robot".into(), &mic).unwrap();
+        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
         assert!(summary.contains("not kept"), "{summary}");
+        assert!(sessions.try_recv().is_err());
+    }
+
+    #[test]
+    fn speaker_changes_are_forwarded_in_order_between_the_capture_records() {
+        use soma_client::speaker::{self, SpeakerChange};
+        let change = SpeakerChange {
+            active: true,
+            at_sample: 8 * soma_client::FRAME_SAMPLES as u64,
+            played: false,
+            initial: false,
+        };
+        let mut bytes = b"sense-live soma-mic\n".to_vec();
+        let mut writer =
+            FramedWriter::open(Vec::new(), soma_client::CONTENT_TYPE, UNIT_SAMPLES).unwrap();
+        let frame = soma_client::FRAME_SAMPLES as u64;
+        writer.record(&capture(7), frame).unwrap();
+        writer
+            .record_as(speaker::CONTENT_TYPE, &speaker::encode(change), 0)
+            .unwrap();
+        writer.record(&capture(8), frame).unwrap();
+        bytes.extend(writer.finish(EndStatus::Complete).unwrap());
+        let (intake, sessions) = intake();
+        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
+        assert!(summary.contains("1 speaker changes"), "{summary}");
+        let got: Vec<_> = sessions.try_recv().unwrap().records.try_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                MicRecord::Capture(capture(7)),
+                MicRecord::Speaker(change),
+                MicRecord::Capture(capture(8)),
+            ]
+        );
+    }
+
+    /// One microphone session is current: a newer one cancels the stream of
+    /// the one before it, and an older one that finishes its hello late is
+    /// refused, whatever order they reach here in.
+    #[test]
+    fn a_newer_microphone_session_cancels_the_older_and_a_late_older_one_is_refused() {
+        let (intake, sessions) = intake();
+        let (older, older_cancelled) = tokio::sync::watch::channel(false);
+        assert!(intake.claim_mic(3, older));
+        let bytes = stream_bytes("soma-mic", soma_client::CONTENT_TYPE, UNIT_SAMPLES, &[]);
+        read_session(&bytes[..], "robot".into(), 5, &intake, cancel()).unwrap();
+        assert!(*older_cancelled.borrow(), "the older stream was cancelled");
+        assert_eq!(sessions.try_recv().unwrap().order, 5);
+        let late = read_session(&bytes[..], "robot".into(), 4, &intake, cancel()).unwrap_err();
+        assert!(late.to_string().contains("older"), "{late}");
         assert!(sessions.try_recv().is_err());
     }
 }
