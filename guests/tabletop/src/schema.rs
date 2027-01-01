@@ -1,0 +1,25 @@
+use blobencodings::UTF8String;
+use inlineencodings::{GenId, Handle, U256BE};
+use triblespace::macros::id_hex;
+use triblespace::prelude::*;
+
+pub const TABLETOP_SCOPE_ID: Id = id_hex!("99C67135DBDBBE1CD0F3A8FDCA87F8F0");
+pub const KIND_DICE_ROLL_ID: Id = id_hex!("5A694A17F530FD668D5BBEEC65B03D26");
+pub const KIND_DECK_ID: Id = id_hex!("5294033B483C466C6F49963591C7A98F");
+pub const KIND_SHUFFLE_ID: Id = id_hex!("DC7C6EC00276839FD341C2D7F4370E3F");
+pub const KIND_DRAW_ID: Id = id_hex!("38A9B80826C2472C62B3B78F7A05D4D6");
+
+attributes! {
+    "1B6310E5EF0DDADFDC0774D17EE9D493" as pub seed: U256BE;
+    "8D90125EF632E1C73CFE824AA5F0DC2B" as pub actor: Handle<UTF8String>;
+    "087A17A9CE3730F4947DEE609388D6DA" as pub spec: Handle<UTF8String>;
+    "C0512C3BA873B556790A9E8FD9C4AE4A" as pub faces: Handle<UTF8String>;
+    "E4398E9775DFC70EA00FCCBB45F4E889" as pub push_of: GenId;
+    "2D2661457ABBBA8EB140457DBE511EF2" as pub cards: Handle<UTF8String>;
+    "D7AD22AAEB1D1E5E44F0500B74DC2A56" as pub deck: GenId;
+    "BA850332F0AE810BA6A55890C5E9DA27" as pub shuffle: GenId;
+    "1DC7A8F64995BBE1C80B5169D08F16DB" as pub previous_draw: GenId;
+    "B111A802EB59244CE6E6AB2CD320FB48" as pub start: U256BE;
+    "4DE58F652C939767E2DC28BC7E868268" as pub count: U256BE;
+    "255BE26FE04A9D8EFA80EE2C383CDDF4" as pub preset: Handle<UTF8String>;
+}
