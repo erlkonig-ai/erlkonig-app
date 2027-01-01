@@ -594,6 +594,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erlkonig-tabletop-guest"
+version = "0.1.2"
+dependencies = [
+ "anybytes",
+ "anyhow",
+ "erlkonig-guest",
+ "triblespace",
+]
+
+[[package]]
 name = "erlkonig-teams-guest"
 version = "0.1.2"
 dependencies = [

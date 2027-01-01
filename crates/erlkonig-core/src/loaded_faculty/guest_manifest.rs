@@ -699,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn all_thirty_guests_manifests_match_source_exports_paths_and_schemas() {
+    fn all_guests_manifests_match_source_exports_paths_and_schemas() {
         let app_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let guests_dir = app_root.join("guests");
         let faculties_root = app_root.join("../faculties");
@@ -716,7 +716,7 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         guest_dirs.sort();
-        assert_eq!(guest_dirs.len(), 30, "expected 30 native Rust guests");
+        assert_eq!(guest_dirs.len(), 31, "expected 31 native Rust guests");
 
         let revisions = BTreeMap::from([
             ("erlkonig-app".to_owned(), "app-rev-test".to_owned()),
@@ -822,6 +822,11 @@ mod tests {
                 let schema_str = rendered["input_schema"].as_str().unwrap();
                 serde_json::from_str::<Value>(schema_str)
                     .unwrap_or_else(|e| panic!("invalid JSON schema for {}: {e}", spec.name));
+                if guest == "tabletop" {
+                    assert_eq!(manifest.tools.len(), 7);
+                    assert!(!schemas.contains_key(&spec.name));
+                    continue;
+                }
                 let builtin = schemas
                     .get(&spec.name)
                     .unwrap_or_else(|| panic!("missing built-in schema for {}", spec.name));
@@ -840,8 +845,8 @@ mod tests {
 
         assert_eq!(
             all_tool_names.len(),
-            190,
-            "expected 190 standard guest tools across 30 guests"
+            197,
+            "expected 190 builtin twins and 7 guest-only tools across 31 guests"
         );
     }
 

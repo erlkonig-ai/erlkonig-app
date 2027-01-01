@@ -1,0 +1,96 @@
+[package]
+name = "erlkonig-tabletop-guest"
+description = "Replayable dice and persistent decks as a native Rust guest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anybytes.workspace = true
+anyhow.workspace = true
+erlkonig-guest = { path = "../erlkonig-guest" }
+triblespace.workspace = true
+
+[package.metadata.erlkonig]
+crate_root = "erlkonig_app/guests/tabletop/src/lib.rs"
+kit = "erlkonig-guest"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/tabletop/src/lib.rs"
+repo = "erlkonig-app"
+source_path = "guests/tabletop/src/lib.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/tabletop/src/schema.rs"
+repo = "erlkonig-app"
+source_path = "guests/tabletop/src/schema.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/tabletop/src/dice.rs"
+repo = "erlkonig-app"
+source_path = "guests/tabletop/src/dice.rs"
+
+[[package.metadata.erlkonig.files]]
+path = "erlkonig_app/guests/tabletop/src/deck.rs"
+repo = "erlkonig-app"
+source_path = "guests/tabletop/src/deck.rs"
+
+[[package.metadata.erlkonig.tools]]
+name = "dice_roll"
+description = "Roll 1–100 dice (2–1000 sides), e.g. 2d6+3, 4dF or 5d6>=6. Push a matching pool by roll ID to reroll misses only."
+input_schema = '{"type":"object","properties":{"spec":{"type":"string","maxLength":32},"push_of":{"type":"string","pattern":"^[a-fA-F0-9]{32}$"},"actor":{"type":"string","minLength":1,"maxLength":256},"label":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false,"required":["spec"]}'
+entry_symbol = "erlkonig_dice_roll"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+
+[[package.metadata.erlkonig.tools]]
+name = "dice_history"
+description = "Show recent rolls, including seed, faces and push lineage. Optional exact actor filter."
+input_schema = '{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"actor":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false}'
+entry_symbol = "erlkonig_dice_history"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = []
+
+[[package.metadata.erlkonig.tools]]
+name = "deck_create"
+description = "Create and shuffle a deck. Choose a preset (default standard-52) or provide ordered card names. Seeds are available to pile readers."
+input_schema = '{"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":256},"cards":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"string","minLength":1,"maxLength":256}},"preset":{"type":"string","enum":["standard-52","standard-54","tarot-78"]},"actor":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false,"required":["name"],"not":{"required":["cards","preset"]}}'
+entry_symbol = "erlkonig_deck_create"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+
+[[package.metadata.erlkonig.tools]]
+name = "deck_draw"
+description = "Draw without replacement by exact deck ID or unique name. Conflicting shuffles require reshuffling."
+input_schema = '{"type":"object","properties":{"deck":{"type":"string","minLength":1,"maxLength":256},"count":{"type":"integer","minimum":1,"maximum":512,"default":1},"label":{"type":"string","minLength":1,"maxLength":256},"actor":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false,"required":["deck"]}'
+entry_symbol = "erlkonig_deck_draw"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+
+[[package.metadata.erlkonig.tools]]
+name = "deck_shuffle"
+description = "Shuffle the whole deck afresh, reconciling all visible shuffle branches."
+input_schema = '{"type":"object","properties":{"deck":{"type":"string","minLength":1,"maxLength":256},"label":{"type":"string","minLength":1,"maxLength":256},"actor":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false,"required":["deck"]}'
+entry_symbol = "erlkonig_deck_shuffle"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+
+[[package.metadata.erlkonig.tools]]
+name = "deck_show"
+description = "Show all shuffle and draw histories, including overlaps and remaining counts."
+input_schema = '{"type":"object","properties":{"deck":{"type":"string","minLength":1,"maxLength":256}},"additionalProperties":false,"required":["deck"]}'
+entry_symbol = "erlkonig_deck_show"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = []
+
+[[package.metadata.erlkonig.tools]]
+name = "deck_list"
+description = "List decks, active shuffles and remaining counts."
+input_schema = '{"type":"object","properties":{},"additionalProperties":false}'
+entry_symbol = "erlkonig_deck_list"
+required_roles = ["99C67135DBDBBE1CD0F3A8FDCA87F8F0"]
+write_roles = []
