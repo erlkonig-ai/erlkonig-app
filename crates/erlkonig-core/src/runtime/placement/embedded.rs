@@ -43,6 +43,10 @@ pub trait ResidentModel: Send + Sync {
     fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
         None
     }
+    /// Body whose live camera the owner subscribes to for this model.
+    fn organ_sender(&self) -> Option<iroh_base::EndpointId> {
+        None
+    }
     /// Optional Soma HTTP(S) origin attached as ephemeral camera perception (`with_soma`).
     fn soma_url(&self) -> Option<&str> {
         None
@@ -211,6 +215,7 @@ pub(super) fn unretire_opening(
 
 type Bound = Arc<OnceLock<Result<Arc<dyn ResidentSessions>, String>>>;
 pub(super) struct Residents {
+    pub(super) camera: Option<drive::perception::CameraFeed>,
     workers: Vec<Worker>,
     stops: Stops,
     faculties: Arc<dyn LoadedFacultyRuntime>,
@@ -226,6 +231,7 @@ pub(super) enum StartOutcome {
 impl Residents {
     pub fn new(stops: Stops, faculties: Arc<dyn LoadedFacultyRuntime>) -> Self {
         Self {
+            camera: None,
             workers: Vec::new(),
             stops,
             faculties,
@@ -357,6 +363,7 @@ impl Residents {
         let spawn = spawn.clone();
         let tools = session();
         let faculties = self.faculties.clone();
+        let camera = self.camera.clone();
         let mut visual_storage = if model.visual_impression_model().is_some()
             && !visual_started.swap(true, Ordering::AcqRel)
         {
@@ -371,6 +378,7 @@ impl Residents {
                     &spawn,
                     &tools,
                     faculties,
+                    camera,
                     &named,
                     model.as_ref(),
                     &bound,
@@ -565,6 +573,7 @@ fn live(
     spawn: &Spawn,
     tools: &Storage,
     faculties: Arc<dyn LoadedFacultyRuntime>,
+    camera: Option<drive::perception::CameraFeed>,
     placement: &Placement,
     model: &dyn ResidentModel,
     bound: &Bound,
@@ -680,6 +689,7 @@ fn live(
     )
     .context(Opening)?
     .with_stop_on_context_exhaustion(true);
+    prepared = prepared.with_camera_feed(camera).context(Opening)?;
     if let Some(url) = model.soma_url() {
         prepared = prepared.with_soma(Some(url)).context(Opening)?;
     }

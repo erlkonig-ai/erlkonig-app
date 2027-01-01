@@ -93,6 +93,9 @@ struct Provision {
     /// Requires `vision: true`.
     #[serde(default)]
     soma_url: Option<String>,
+    /// Endpoint identity of a body pushing its live camera to the node.
+    #[serde(default)]
+    organ_sender: Option<String>,
     #[serde(default)]
     camera_wake: Option<super::local_mind::CameraWakeProvision>,
     /// Optional absolute path to a persisted 2-fold BF16 Tier-1 prompt-injection
@@ -267,8 +270,17 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         usize::try_from(p.context_window_tokens.get())? <= p.total_context_tokens.get(),
         "one context exceeds total context tokens"
     );
+    if let Some(sender) = &p.organ_sender {
+        ensure!(
+            p.soma_url.is_none(),
+            "organ_sender and soma_url are mutually exclusive"
+        );
+        super::super::organ::parse_sender(sender)?;
+        ensure!(p.vision, "organ_sender requires vision: true");
+    }
+    let camera = p.soma_url.is_some() || p.organ_sender.is_some();
     if let Some(cw) = p.camera_wake {
-        ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
+        ensure!(camera, "camera_wake requires soma_url or organ_sender");
         ensure!(
             cw.semantic_threshold.is_none(),
             "camera_wake.semantic_threshold is not supported on Mini residents"
@@ -349,6 +361,12 @@ impl ResidentModel for Mini {
     }
     fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
         self.provision.camera_wake.map(|cw| cw.into_config().expect("validated provision"))
+    }
+    fn organ_sender(&self) -> Option<iroh_base::EndpointId> {
+        self.provision
+            .organ_sender
+            .as_deref()
+            .map(|s| super::super::organ::parse_sender(s).expect("validated provision"))
     }
     fn soma_url(&self) -> Option<&str> {
         self.provision.soma_url.as_deref()
@@ -897,6 +915,24 @@ mod tests {
             "tensor_pool_bytes": 1024
         });
         assert!(parse_provision(&serde_json::to_vec(&base).unwrap()).unwrap().0.soma_url.is_none());
+
+        let id = iroh::MlDsa44SecretKey::from_seed(&[5; 32])
+            .unwrap()
+            .endpoint_id();
+        let mut eye = base.clone();
+        eye["organ_sender"] = id.to_string().into();
+        eye["camera_wake"] = serde_json::json!({});
+        assert!(parse_provision(&serde_json::to_vec(&eye).unwrap()).is_err());
+        eye["vision"] = true.into();
+        let parsed = parse_provision(&serde_json::to_vec(&eye).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(parsed.organ_sender, Some(id.to_string()));
+        eye["soma_url"] = "http://127.0.0.1:8765".into();
+        assert!(parse_provision(&serde_json::to_vec(&eye).unwrap()).is_err());
+        eye.as_object_mut().unwrap().remove("soma_url");
+        eye["organ_sender"] = "invalid".into();
+        assert!(parse_provision(&serde_json::to_vec(&eye).unwrap()).is_err());
 
         let mut blind_soma = base.clone();
         blind_soma["soma_url"] = "http://127.0.0.1:8765".into();

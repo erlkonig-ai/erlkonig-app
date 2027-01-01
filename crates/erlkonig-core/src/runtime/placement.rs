@@ -240,6 +240,11 @@ impl<W> PlacementExecutor<W> {
     }
 
     #[cfg(feature = "embedded-drive")]
+    pub(super) fn organ_sender(&self) -> Option<iroh_base::EndpointId> {
+        self.model.as_ref()?.organ_sender()
+    }
+
+    #[cfg(feature = "embedded-drive")]
     pub(crate) fn embedded_tier1_watcher(&self) -> Option<Arc<dyn crate::tool_gate::Tier1Watcher>> {
         self.model.as_ref().and_then(|model| model.tier1_watcher())
     }
@@ -699,6 +704,7 @@ pub(super) fn run(
     hosted_mcp: Option<(String, Arc<super::hosted_mcp::HostedMcpAuthority>)>,
     #[cfg(feature = "embedded-drive")] resident_stops: embedded::Stops,
     #[cfg(feature = "embedded-drive")] resident_faculties: Arc<dyn crate::loaded_faculty::LoadedFacultyRuntime>,
+    #[cfg(feature = "embedded-drive")] organ: Option<super::organ::OrganIntake>,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let result = (|| {
@@ -731,6 +737,11 @@ pub(super) fn run(
         let mut last_problem = None;
         #[cfg(feature = "embedded-drive")]
         let mut residents = embedded::Residents::new(resident_stops, resident_faculties);
+        #[cfg(feature = "embedded-drive")]
+        if let Some(sender) = provision.organ_sender() {
+            let intake = organ.as_ref().context("missing resident organ intake")?;
+            residents.camera = Some(drive::perception::CameraFeed(intake.camera_watch(sender)?));
+        }
         #[cfg(feature = "embedded-drive")]
         if let Some(model) = provision.model.as_ref() {
             if model.eager_bind_for_watcher() {

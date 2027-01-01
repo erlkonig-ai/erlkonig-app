@@ -14,8 +14,9 @@
 //! forwarded in order between them. Each stream is numbered when it is
 //! accepted, across reconnects, and one microphone session is current: a newer
 //! one cancels the older stream (even a stalled one), and an older one that
-//! finishes its hello late is refused. Other senses are read to their end and
-//! not kept: nothing in the owner consumes a camera stream from the organ yet.
+//! finishes its hello late is refused. Each body has an independent camera
+//! session with the same ordering rule. Its latest complete capture is shared
+//! by local readers, including readers joining after publication.
 //!
 //! The same connection carries the owner's voice the other way
 //! ([`OrganIntake::speak`]): a bidirectional stream with the hello
@@ -26,7 +27,7 @@
 //! speaker changes on the microphone stream, cover the owner's voice too: room
 //! hearing holds it out by capture coordinates. Dropping the speech cuts it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -36,7 +37,9 @@ use faculties::hear::room::live::{MicRecord, MicSession};
 use framed_stream::{EndStatus, Frame, FramedReader, FramedWriter, UNIT_SAMPLES};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh_base::EndpointId;
+use soma_client::camera::{self, CameraRecord};
 pub use soma_client::speaker::SpeakReceipt;
+use tokio::sync::watch;
 use triblespace_net::peer::ServedProtocol;
 
 /// The ephemeral live organ protocol.
@@ -47,24 +50,89 @@ const MAX_HELLO: usize = 256;
 /// waits: about ten seconds of capture.
 const MIC_BACKLOG: usize = 128;
 
+type Session = Mutex<Option<(u64, watch::Sender<bool>)>>;
+
+fn claim(slot: &Session, order: u64, cancel: watch::Sender<bool>) -> bool {
+    let mut current = slot.lock().unwrap();
+    if let Some((previous_order, previous)) = current.as_ref() {
+        if *previous_order >= order {
+            return false;
+        }
+        let _ = previous.send(true);
+    }
+    *current = Some((order, cancel));
+    true
+}
+
+struct Eye {
+    current: Session,
+    latest: watch::Sender<Option<Arc<CameraRecord>>>,
+}
+
+impl Eye {
+    fn publish(&self, order: u64, frame: CameraRecord) -> Result<()> {
+        // Cancellation stops the network pump, but its queued bytes can still
+        // arrive here. Serialize publication with replacement, even across epochs.
+        let current = self.current.lock().unwrap();
+        ensure!(
+            current.as_ref().is_some_and(|(n, _)| *n == order),
+            "camera session replaced"
+        );
+        self.latest.send_if_modified(|slot| {
+            if let Some(last) = slot {
+                if last.header.epoch == frame.header.epoch && last.header.seq >= frame.header.seq {
+                    return false;
+                }
+            }
+            *slot = Some(Arc::new(frame));
+            true
+        });
+        Ok(())
+    }
+}
+
+fn camera_record(mut payload: &[u8]) -> Result<CameraRecord> {
+    let (frame, _) = camera::CameraDecoder::new(&mut payload)
+        .next_record()?
+        .context("empty camera record")?;
+    ensure!(payload.is_empty(), "trailing bytes in camera record");
+    Ok(frame)
+}
+
 /// Who may push senses into this owner, and where microphone sessions go.
 #[derive(Clone)]
 pub struct OrganIntake {
-    senders: Arc<Vec<EndpointId>>,
-    mic: mpsc::Sender<MicSession>,
+    eyes: Arc<HashMap<EndpointId, Eye>>,
+    mic: Option<(EndpointId, mpsc::Sender<MicSession>)>,
     /// The order the next accepted stream gets, across reconnects.
     next_order: Arc<AtomicU64>,
     /// The current microphone session: its order and how to cancel its stream.
-    current_mic: Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>,
+    current_mic: Arc<Session>,
     /// The bodies connected now, the newest connection of each sender.
     bodies: Arc<Mutex<Vec<(EndpointId, Connection)>>>,
 }
 
 impl OrganIntake {
-    pub fn new(senders: Vec<EndpointId>, mic: mpsc::Sender<MicSession>) -> Result<Self> {
-        ensure!(!senders.is_empty(), "an organ needs at least one sender");
+    pub fn new(
+        senders: Vec<EndpointId>,
+        mic: Option<(EndpointId, mpsc::Sender<MicSession>)>,
+    ) -> Result<Self> {
+        let eyes: HashMap<_, _> = senders
+            .into_iter()
+            .chain(mic.as_ref().map(|(peer, _)| *peer))
+            .map(|peer| {
+                (
+                    peer,
+                    Eye {
+                        current: Mutex::default(),
+                        latest: watch::Sender::new(None),
+                    },
+                )
+            })
+            .collect();
+        ensure!(!eyes.is_empty(), "an organ needs at least one sender");
         Ok(Self {
-            senders: Arc::new(senders),
+            eyes: Arc::new(eyes),
             mic,
             next_order: Arc::default(),
             current_mic: Arc::default(),
@@ -120,15 +188,31 @@ impl OrganIntake {
     /// Make the stream numbered `order` the current microphone session,
     /// cancelling the one before it, unless a newer one already is.
     fn claim_mic(&self, order: u64, cancel: tokio::sync::watch::Sender<bool>) -> bool {
-        let mut current = self.current_mic.lock().unwrap();
-        if let Some((current_order, previous)) = current.as_ref() {
-            if *current_order > order {
-                return false;
-            }
-            let _ = previous.send(true);
-        }
-        *current = Some((order, cancel));
-        true
+        claim(&self.current_mic, order, cancel)
+    }
+
+    fn claim_eye(&self, peer: EndpointId, order: u64, cancel: watch::Sender<bool>) -> Result<&Eye> {
+        let eye = self.eyes.get(&peer).context("unconfigured camera sender")?;
+        ensure!(
+            claim(&eye.current, order, cancel),
+            "camera session {order} is older than the current one"
+        );
+        Ok(eye)
+    }
+
+    /// The latest capture stays available across stream ends, like an unread
+    /// HTTP frame. Only a newer capture can replace it.
+    #[cfg(any(test, feature = "embedded-drive"))]
+    pub fn camera_watch(
+        &self,
+        sender: EndpointId,
+    ) -> Result<watch::Receiver<Option<Arc<CameraRecord>>>> {
+        Ok(self
+            .eyes
+            .get(&sender)
+            .context("unconfigured camera sender")?
+            .latest
+            .subscribe())
     }
 
     /// The protocol the node's endpoint serves for this intake.
@@ -171,7 +255,7 @@ pub fn parse_sender(text: &str) -> Result<EndpointId> {
 
 async fn serve(connection: Connection, intake: OrganIntake) {
     let peer = connection.remote_id();
-    if !intake.senders.contains(&peer) {
+    if !intake.eyes.contains_key(&peer) {
         eprintln!("organ: {peer}: refused a sender that is not configured");
         connection.close(1u32.into(), b"not a configured sender");
         return;
@@ -225,9 +309,8 @@ async fn session(mut stream: RecvStream, peer: EndpointId, order: u64, intake: O
             }
         }
     });
-    let sender = peer.to_string();
     let outcome = tokio::task::spawn_blocking(move || {
-        read_session(ChunkReader::new(rx), sender, order, &intake, cancel)
+        read_session(ChunkReader::new(rx), peer, order, &intake, cancel)
     })
     .await;
     pump.abort();
@@ -238,10 +321,10 @@ async fn session(mut stream: RecvStream, peer: EndpointId, order: u64, intake: O
     }
 }
 
-/// Read one session to its END and hand microphone records to room hearing.
+/// Dispatch one session by content type and authenticated peer.
 fn read_session(
     mut reader: impl Read,
-    sender: String,
+    peer: EndpointId,
     order: u64,
     intake: &OrganIntake,
     cancel: tokio::sync::watch::Sender<bool>,
@@ -249,7 +332,31 @@ fn read_session(
     let label = read_hello(&mut reader)?;
     let mut frames = FramedReader::open(reader)?;
     let content_type = frames.content_type().to_string();
-    if content_type == soma_client::CONTENT_TYPE {
+    if content_type == camera::CONTENT_TYPE {
+        ensure!(
+            frames.unit() == framed_stream::UNIT_FRAMES,
+            "camera unit must be frames"
+        );
+        let eye = intake.claim_eye(peer, order, cancel)?;
+        loop {
+            match frames.next_frame()? {
+                Frame::Record(record) => {
+                    ensure!(
+                        record.extent == 1 && record.content_type() == camera::CONTENT_TYPE,
+                        "expected one Soma camera frame"
+                    );
+                    eye.publish(order, camera_record(&record.payload)?)?;
+                }
+                Frame::End(status) => return Ok(format!("{label}: camera {status:?}")),
+                _ => {}
+            }
+        }
+    }
+    // A peer admitted for vision must never claim another body's microphone.
+    if content_type == soma_client::CONTENT_TYPE
+        && let Some((sender, mic)) = &intake.mic
+        && *sender == peer
+    {
         ensure!(
             frames.unit() == UNIT_SAMPLES,
             "a microphone stream in unit {:?}",
@@ -260,14 +367,12 @@ fn read_session(
             "microphone session {order} is older than the current one"
         );
         let (records, session_records) = mpsc::sync_channel(MIC_BACKLOG);
-        intake
-            .mic
-            .send(MicSession {
-                sender,
-                order,
-                records: session_records,
-            })
-            .map_err(|_| anyhow::anyhow!("room hearing is not listening"))?;
+        mic.send(MicSession {
+            sender: peer.to_string(),
+            order,
+            records: session_records,
+        })
+        .map_err(|_| anyhow::anyhow!("room hearing is not listening"))?;
         let (mut count, mut changes) = (0u64, 0u64);
         loop {
             match frames.next_frame()? {
@@ -493,12 +598,21 @@ mod tests {
         out
     }
 
+    fn peer(seed: u8) -> EndpointId {
+        iroh::MlDsa44SecretKey::from_seed(&[seed; 32])
+            .unwrap()
+            .endpoint_id()
+    }
+
     fn intake() -> (OrganIntake, mpsc::Receiver<MicSession>) {
         let (mic, sessions) = mpsc::channel();
         let robot = iroh::MlDsa44SecretKey::from_seed(&[5; 32])
             .unwrap()
             .endpoint_id();
-        (OrganIntake::new(vec![robot], mic).unwrap(), sessions)
+        (
+            OrganIntake::new(vec![robot], Some((robot, mic))).unwrap(),
+            sessions,
+        )
     }
 
     fn cancel() -> tokio::sync::watch::Sender<bool> {
@@ -523,10 +637,10 @@ mod tests {
             &records,
         );
         let (intake, sessions) = intake();
-        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
+        let summary = read_session(&bytes[..], peer(5), 0, &intake, cancel()).unwrap();
         assert!(summary.contains("3 microphone records"), "{summary}");
         let session = sessions.try_recv().unwrap();
-        assert_eq!(session.sender, "robot");
+        assert_eq!(session.sender, peer(5).to_string());
         let got: Vec<_> = session.records.try_iter().collect();
         assert_eq!(
             got,
@@ -540,7 +654,7 @@ mod tests {
     #[test]
     fn a_session_that_is_not_the_protocol_is_refused() {
         let (intake, sessions) = intake();
-        let read = |bytes: &[u8]| read_session(bytes, "robot".into(), 0, &intake, cancel());
+        let read = |bytes: &[u8]| read_session(bytes, peer(5), 0, &intake, cancel());
         assert!(read(&b"hello there\n"[..]).is_err());
         let bad_label = stream_bytes("soma mic", soma_client::CONTENT_TYPE, UNIT_SAMPLES, &[]);
         assert!(read(&bad_label[..]).is_err());
@@ -562,12 +676,12 @@ mod tests {
     fn a_sense_without_a_consumer_is_read_to_its_end_and_not_kept() {
         let (intake, sessions) = intake();
         let bytes = stream_bytes(
-            "soma-camera",
-            soma_client::camera::CONTENT_TYPE,
+            "other",
+            "application/octet-stream",
             framed_stream::UNIT_FRAMES,
             &[vec![1, 2, 3]],
         );
-        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
+        let summary = read_session(&bytes[..], peer(5), 0, &intake, cancel()).unwrap();
         assert!(summary.contains("not kept"), "{summary}");
         assert!(sessions.try_recv().is_err());
     }
@@ -592,7 +706,7 @@ mod tests {
         writer.record(&capture(8), frame).unwrap();
         bytes.extend(writer.finish(EndStatus::Complete).unwrap());
         let (intake, sessions) = intake();
-        let summary = read_session(&bytes[..], "robot".into(), 0, &intake, cancel()).unwrap();
+        let summary = read_session(&bytes[..], peer(5), 0, &intake, cancel()).unwrap();
         assert!(summary.contains("1 speaker changes"), "{summary}");
         let got: Vec<_> = sessions.try_recv().unwrap().records.try_iter().collect();
         assert_eq!(
@@ -614,33 +728,134 @@ mod tests {
         let (older, older_cancelled) = tokio::sync::watch::channel(false);
         assert!(intake.claim_mic(3, older));
         let bytes = stream_bytes("soma-mic", soma_client::CONTENT_TYPE, UNIT_SAMPLES, &[]);
-        read_session(&bytes[..], "robot".into(), 5, &intake, cancel()).unwrap();
+        read_session(&bytes[..], peer(5), 5, &intake, cancel()).unwrap();
         assert!(*older_cancelled.borrow(), "the older stream was cancelled");
         assert_eq!(sessions.try_recv().unwrap().order, 5);
-        let late = read_session(&bytes[..], "robot".into(), 4, &intake, cancel()).unwrap_err();
+        let late = read_session(&bytes[..], peer(5), 4, &intake, cancel()).unwrap_err();
         assert!(late.to_string().contains("older"), "{late}");
         assert!(sessions.try_recv().is_err());
     }
 
-    /// An owner endpoint serving the intake, and a body (the configured
-    /// robot key) connected to it; returns the body's side once the intake
-    /// knows it.
-    async fn connected_body(intake: &OrganIntake) -> (iroh::Endpoint, iroh::Endpoint, Connection) {
-        let provider = triblespace_net::transport::iroh::transport_crypto_provider;
-        let bind = |seed: u8, alpns: Vec<Vec<u8>>| async move {
-            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .crypto_provider(provider())
-                .relay_mode(iroh::RelayMode::Disabled)
-                .identity(iroh::MlDsa44SecretKey::from_seed(&[seed; 32]).unwrap())
-                .alpns(alpns)
-                .bind_addr("127.0.0.1:0")
-                .unwrap()
-                .bind()
-                .await
-                .unwrap()
+    fn jpeg(epoch: u64, seq: u64) -> Vec<u8> {
+        camera::encode_record(
+            &camera::CameraHeader {
+                epoch,
+                seq,
+                width: 8,
+                height: 8,
+                flags: 0,
+                capture_unix_ns: 55,
+                capture_mono_ns: 44,
+            },
+            include_bytes!("../tests/fixtures/camera-first.jpg"),
+        )
+    }
+
+    fn eye_bytes(payload: &[u8], unit: &str, extent: u64) -> Vec<u8> {
+        let mut bytes = b"sense-live eye\n".to_vec();
+        let mut writer = FramedWriter::open(&mut bytes, camera::CONTENT_TYPE, unit).unwrap();
+        writer.record(payload, extent).unwrap();
+        writer.finish(EndStatus::Complete).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn only_one_complete_capture_per_frame() {
+        let intake = OrganIntake::new(vec![peer(5)], None).unwrap();
+        let good = jpeg(5, 6);
+        for (i, invalid) in [
+            eye_bytes(&good, UNIT_SAMPLES, 1),
+            eye_bytes(&good, framed_stream::UNIT_FRAMES, 2),
+            eye_bytes(b"bad", framed_stream::UNIT_FRAMES, 1),
+            eye_bytes(&good[..good.len() - 1], framed_stream::UNIT_FRAMES, 1),
+            eye_bytes(
+                &[good.clone(), good].concat(),
+                framed_stream::UNIT_FRAMES,
+                1,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(read_session(&invalid[..], peer(5), i as u64, &intake, cancel()).is_err());
+        }
+        let watch = intake.camera_watch(peer(5)).unwrap();
+        assert!(watch.borrow().is_none());
+        let valid = eye_bytes(&jpeg(5, 6), framed_stream::UNIT_FRAMES, 1);
+        read_session(&valid[..], peer(5), 5, &intake, cancel()).unwrap();
+        assert_eq!(watch.borrow().as_ref().unwrap().header.seq, 6);
+    }
+
+    #[test]
+    fn independent_eyes_reject_late_hello_and_queued_old_epoch() {
+        let (mic, sessions) = mpsc::channel();
+        let intake =
+            OrganIntake::new(vec![peer(5), peer(6), peer(6)], Some((peer(5), mic))).unwrap();
+        assert_eq!(intake.eyes.len(), 2);
+        let mut a = intake.camera_watch(peer(5)).unwrap();
+        let b = intake.camera_watch(peer(6)).unwrap();
+        assert!(intake.camera_watch(peer(7)).is_err());
+        let push = |sender, order, epoch, seq| {
+            let bytes = eye_bytes(&jpeg(epoch, seq), framed_stream::UNIT_FRAMES, 1);
+            read_session(&bytes[..], sender, order, &intake, cancel())
         };
-        let owner = bind(9, vec![LIVE_ALPN.to_vec()]).await;
-        let body = bind(5, vec![]).await;
+        let (old, cancelled) = watch::channel(false);
+        let eye = intake.claim_eye(peer(5), 1, old).unwrap();
+        eye.publish(1, camera_record(&jpeg(7, 100)).unwrap())
+            .unwrap();
+        push(peer(6), 2, 1, 1).unwrap();
+        assert!(!*cancelled.borrow());
+        assert_eq!(b.borrow().as_ref().unwrap().header.epoch, 1);
+        assert_eq!(a.borrow_and_update().as_ref().unwrap().header.seq, 100);
+        for (order, seq) in [(3, 100), (4, 99)] {
+            push(peer(5), order, 7, seq).unwrap();
+            assert!(!a.has_changed().unwrap());
+        }
+        assert!(*cancelled.borrow());
+        push(peer(5), 6, 8, 1).unwrap();
+        assert!(push(peer(5), 5, 7, 101).is_err());
+        assert!(
+            eye.publish(1, camera_record(&jpeg(7, 101)).unwrap())
+                .is_err()
+        );
+        assert_eq!(a.borrow().as_ref().unwrap().header.epoch, 8);
+        let second = intake.camera_watch(peer(5)).unwrap();
+        assert!(Arc::ptr_eq(
+            a.borrow().as_ref().unwrap(),
+            second.borrow().as_ref().unwrap()
+        ));
+        let (active, replaced) = watch::channel(false);
+        assert!(intake.claim_mic(1, active));
+        let ear = stream_bytes(
+            "ear",
+            soma_client::CONTENT_TYPE,
+            UNIT_SAMPLES,
+            &[capture(1)],
+        );
+        read_session(&ear[..], peer(6), 7, &intake, cancel()).unwrap();
+        assert!(!*replaced.borrow());
+        assert!(sessions.try_recv().is_err());
+    }
+
+    async fn bind(seed: u8, alpns: Vec<Vec<u8>>) -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .identity(iroh::MlDsa44SecretKey::from_seed(&[seed; 32]).unwrap())
+            .alpns(alpns)
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    async fn dial(
+        intake: &OrganIntake,
+        owner: &iroh::Endpoint,
+        seed: u8,
+    ) -> (iroh::Endpoint, Connection) {
+        let body = bind(seed, vec![]).await;
         let port = owner
             .bound_sockets()
             .into_iter()
@@ -659,6 +874,77 @@ mod tests {
         };
         let connection = body.connect(address, LIVE_ALPN).await.unwrap();
         accepting.await.unwrap();
+        (body, connection)
+    }
+
+    #[tokio::test]
+    async fn live_eyes_share_transport_with_audio_and_replace_stalled_streams() {
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            let (mic, sessions) = mpsc::channel();
+            let intake = OrganIntake::new(vec![peer(6)], Some((peer(5), mic))).unwrap();
+            let owner = bind(9, vec![LIVE_ALPN.to_vec()]).await;
+            let (_outsider, refused) = dial(&intake, &owner, 7).await;
+            assert!(
+                refused
+                    .closed()
+                    .await
+                    .to_string()
+                    .contains("not a configured sender")
+            );
+            let (_body, conn) = dial(&intake, &owner, 5).await;
+            let (_other, other) = dial(&intake, &owner, 6).await;
+            let mut a = intake.camera_watch(peer(5)).unwrap();
+            let mut b = intake.camera_watch(peer(6)).unwrap();
+            let mut stalled = conn.open_uni().await.unwrap();
+            let bytes = eye_bytes(&jpeg(1, 9), framed_stream::UNIT_FRAMES, 1);
+            stalled.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
+            a.changed().await.unwrap();
+            let mut ear = conn.open_uni().await.unwrap();
+            ear.write_all(&stream_bytes(
+                "ear",
+                soma_client::CONTENT_TYPE,
+                UNIT_SAMPLES,
+                &[capture(1)],
+            ))
+            .await
+            .unwrap();
+            ear.finish().unwrap();
+            let mut eye = other.open_uni().await.unwrap();
+            eye.write_all(&eye_bytes(&jpeg(2, 1), framed_stream::UNIT_FRAMES, 1))
+                .await
+                .unwrap();
+            eye.finish().unwrap();
+            b.changed().await.unwrap();
+            assert_eq!(b.borrow().as_ref().unwrap().header.epoch, 2);
+            assert_eq!(a.borrow().as_ref().unwrap().header.epoch, 1);
+            let mut replacement = conn.open_uni().await.unwrap();
+            replacement
+                .write_all(&eye_bytes(&jpeg(3, 0), framed_stream::UNIT_FRAMES, 1))
+                .await
+                .unwrap();
+            replacement.finish().unwrap();
+            a.changed().await.unwrap();
+            assert_eq!(a.borrow().as_ref().unwrap().header.epoch, 3);
+            assert!(stalled.stopped().await.unwrap().is_some());
+            let session = loop {
+                if let Ok(session) = sessions.try_recv() {
+                    break session;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(session.sender, peer(5).to_string());
+            owner.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An owner endpoint serving the intake, and a body (the configured
+    /// robot key) connected to it; returns the body's side once the intake
+    /// knows it.
+    async fn connected_body(intake: &OrganIntake) -> (iroh::Endpoint, iroh::Endpoint, Connection) {
+        let owner = bind(9, vec![LIVE_ALPN.to_vec()]).await;
+        let (body, connection) = dial(intake, &owner, 5).await;
         for _ in 0..200 {
             if !intake.bodies.lock().unwrap().is_empty() {
                 break;

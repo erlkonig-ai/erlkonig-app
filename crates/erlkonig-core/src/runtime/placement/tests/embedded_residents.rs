@@ -31,6 +31,7 @@ struct Measurements {
     visual_maintainer_starts: AtomicUsize,
     accepts_image: bool,
     camera_wake: bool,
+    organ_sender: Option<iroh_base::EndpointId>,
     semantic_camera_threshold: Option<f32>,
     semantic_veto: std::sync::atomic::AtomicBool,
     semantic_calls: AtomicUsize,
@@ -95,6 +96,9 @@ impl ResidentModel for Model {
             semantic_threshold: self.0.semantic_camera_threshold,
             ..Default::default()
         })
+    }
+    fn organ_sender(&self) -> Option<iroh_base::EndpointId> {
+        self.0.organ_sender
     }
     fn soma_url(&self) -> Option<&str> {
         self.4.as_deref()
@@ -1588,6 +1592,125 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
     assert!(!error && text.contains("Added goal"), "{text}");
     runtime.finish()?;
     storage.close()
+}
+
+#[test]
+fn embedded_resident_organ_camera_wakes_without_http_or_archival() -> Result<()> {
+    use crate::runtime::organ::LIVE_ALPN;
+    use drive::world::CaptureTiming;
+    use framed_stream::{EndStatus, FramedWriter, UNIT_FRAMES};
+    use soma_client::camera;
+
+    const FIRST: &[u8] = include_bytes!("../../../tests/fixtures/camera-first.jpg");
+    const LATEST: &[u8] = include_bytes!("../../../tests/fixtures/camera-latest.jpg");
+    let robot = iroh::MlDsa44SecretKey::from_seed(&[5; 32])?;
+    let model = Model(
+        Arc::new(Measurements {
+            accepts_image: true,
+            camera_wake: true,
+            organ_sender: Some(robot.endpoint_id()),
+            ..Default::default()
+        }),
+        1,
+        None,
+        None,
+        None,
+    );
+    let temp = tempfile::tempdir()?;
+    let (fixture, _publisher) = declared(&temp, &model, &[NAMES[0]])?;
+    let mut runtime = fixture.start()?;
+    wait(&runtime, || {
+        let node = runtime.status().node;
+        node.node_id.is_some()
+            && !node.bound_sockets.is_empty()
+            && model.0.queries[0].load(Ordering::Acquire) == 1
+    });
+    let node = runtime.status().node;
+    let id =
+        iroh_base::EndpointId::from_raw(hex::decode(node.node_id.unwrap())?.try_into().unwrap());
+    let port = node
+        .bound_sockets
+        .iter()
+        .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+        .find(|a| a.is_ipv4())
+        .unwrap()
+        .port();
+    let address = iroh_base::EndpointAddr::from(id)
+        .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    let rt = tokio::runtime::Runtime::new()?;
+    let (endpoint, conn) = rt.block_on(async {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(triblespace_net::transport::iroh::transport_crypto_provider())
+            .relay_mode(iroh::RelayMode::Disabled)
+            .identity(robot)
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        let conn = endpoint.connect(address, LIVE_ALPN).await?;
+        Ok::<_, anyhow::Error>((endpoint, conn))
+    })?;
+    // The model is already parked. Give it a baseline, then keep offering
+    // fresh captures through the mock mind's first refused wake preview.
+    let mut seq = 0;
+    let mut push = |jpeg: &[u8]| -> Result<()> {
+        seq += 1;
+        let header = camera::CameraHeader {
+            epoch: 42,
+            seq,
+            capture_unix_ns: 55,
+            capture_mono_ns: 44,
+            width: 8,
+            height: 8,
+            flags: 0,
+        };
+        let mut bytes = b"sense-live eye\n".to_vec();
+        let mut writer = FramedWriter::open(&mut bytes, camera::CONTENT_TYPE, UNIT_FRAMES)?;
+        writer.record(&camera::encode_record(&header, jpeg), 1)?;
+        writer.finish(EndStatus::Complete)?;
+        rt.block_on(async {
+            let mut stream = conn.open_uni().await?;
+            stream.write_all(&bytes).await?;
+            stream.finish()?;
+            Ok(())
+        })
+    };
+    for _ in 0..6 {
+        push(FIRST)?;
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(model.0.queries[0].load(Ordering::Acquire), 1);
+    for _ in 0..60 {
+        push(LATEST)?;
+        thread::sleep(Duration::from_millis(100));
+        if model.0.queries[0].load(Ordering::Acquire) == 2 {
+            break;
+        }
+    }
+    wait(&runtime, || model.0.queries[0].load(Ordering::Acquire) == 2);
+    let refused = model.0.refused_camera.lock().unwrap().unwrap();
+    assert!(
+        model
+            .0
+            .sensed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(source, mime, bytes, cap)| {
+                source == "soma-camera"
+                    && mime == "image/jpeg"
+                    && bytes == LATEST
+                    && matches!(cap, Some(CaptureTiming::CameraSceneChange(h, score))
+                if h.seq > refused && h.epoch == 42 && h.capture_mono_ns == 44
+                    && h.capture_unix_ns == 55 && f32::from_bits(*score) >= 0.12)
+            })
+    );
+    rt.block_on(endpoint.close());
+    runtime.finish()?;
+    let pile = std::fs::read(fixture.layout.selected_node()?.0.pile)?;
+    for jpeg in [FIRST, LATEST] {
+        assert!(!pile.windows(jpeg.len()).any(|w| w == jpeg));
+    }
+    Ok(())
 }
 
 #[test]

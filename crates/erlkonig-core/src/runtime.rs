@@ -924,9 +924,14 @@ impl Runtime {
             "erlkonig-endpoint-{}.lock",
             hex::encode(binding.signer)
         ));
-        // The node's organ: served on the node's endpoint when room hearing
-        // listens to a body's pushes rather than to Soma's HTTP capture.
-        let mut organ_intake = None;
+        // One endpoint for both senses. Camera admission grants no microphone access.
+        #[cfg(feature = "embedded-drive")]
+        let camera = placement_executor
+            .as_ref()
+            .and_then(|executor| executor.organ_sender());
+        #[cfg(not(feature = "embedded-drive"))]
+        let camera: Option<iroh_base::EndpointId> = None;
+        let mut microphone = None;
         if let Some(config) = control.room_hearing() {
             let mut session = match room_hearing::prepare_session(
                 &config, &app.node, &app.shared_storage, writer.id(),
@@ -941,11 +946,19 @@ impl Runtime {
                     Err(error) => { let _ = app.finish(); return Err(error); }
                 };
                 let (mic, feed) = std::sync::mpsc::channel();
-                organ_intake = Some(organ::OrganIntake::new(vec![sender], mic)?);
+                microphone = Some((sender, mic));
                 session = session.with_organ_feed(feed);
             }
             app.workers.push(room_hearing::spawn(config, session, app.stop.subscribe(), app.status.clone())?);
         }
+        let organ_intake = if camera.is_some() || microphone.is_some() {
+            Some(organ::OrganIntake::new(
+                camera.into_iter().collect(),
+                microphone,
+            )?)
+        } else {
+            None
+        };
         if let Some(config) = control.gaze_reflex() {
             let session = match gaze_reflex::prepare_session(&config, &app.node, &app.shared_storage, writer.id()) {
                 Ok(session) => session,
@@ -1068,6 +1081,8 @@ impl Runtime {
                 .expect("placement drain channel created with executor");
             #[cfg(feature = "embedded-drive")]
             let resident_stops = app.resident_stops.clone();
+            #[cfg(feature = "embedded-drive")]
+            let resident_organ = organ_intake.clone();
             // The node provisions and binds its hosted children's delivery only
             // where its delivery profiles are its own.
             let delivery = provisioned.then(|| (layout.dir.clone(), parented.clone()));
@@ -1075,19 +1090,25 @@ impl Runtime {
             app.workers.push(
                 thread::Builder::new()
                     .name("erlkonig-zooids".into())
-                    .spawn(move || placement::run(
-                        executor,
-                        binding,
-                        node,
-                        state,
-                        stop,
-                        observe,
-                        drain_rx,
-                        delivery,
-                        placement_hosted_mcp,
-                        #[cfg(feature = "embedded-drive")] resident_stops,
-                        #[cfg(feature = "embedded-drive")] resident_faculties,
-                    ))?,
+                    .spawn(move || {
+                        placement::run(
+                            executor,
+                            binding,
+                            node,
+                            state,
+                            stop,
+                            observe,
+                            drain_rx,
+                            delivery,
+                            placement_hosted_mcp,
+                            #[cfg(feature = "embedded-drive")]
+                            resident_stops,
+                            #[cfg(feature = "embedded-drive")]
+                            resident_faculties,
+                            #[cfg(feature = "embedded-drive")]
+                            resident_organ,
+                        )
+                    })?,
             );
             Some(refresh)
         } else {

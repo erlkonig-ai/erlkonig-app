@@ -96,10 +96,13 @@ struct Provision {
     /// Optional Soma HTTP(S) origin for live ephemeral `/camera/stream` vision perception.
     #[serde(default)]
     soma_url: Option<String>,
+    /// Endpoint identity of a body pushing its live camera to the node.
+    #[serde(default)]
+    organ_sender: Option<String>,
     #[serde(default)]
     camera_wake: Option<super::local_mind::CameraWakeProvision>,
     /// Optional sparse video-stream compression (`Top4Cos` gating + NVFP4 keyframe/delta
-    /// packing) for live Soma camera frames. Changes representation only — `soma_url`
+    /// packing) for live Soma camera frames. Changes representation only — `soma_url` or `organ_sender`
     /// grants live camera perception independently (absent = ordinary raw JPEG path;
     /// present without `camera_wake` compresses ambient frames without parked wake).
     #[serde(default)]
@@ -557,12 +560,23 @@ fn parse_provision(bytes: &[u8]) -> Result<(Provision, ModelOptions, Id)> {
         min_p: p.min_p,
     };
     sampling.validate()?;
+    if let Some(sender) = &p.organ_sender {
+        ensure!(
+            p.soma_url.is_none(),
+            "organ_sender and soma_url are mutually exclusive"
+        );
+        super::super::organ::parse_sender(sender)?;
+    }
+    let camera = p.soma_url.is_some() || p.organ_sender.is_some();
     if let Some(cw) = p.camera_wake {
-        ensure!(p.soma_url.is_some(), "camera_wake requires soma_url");
+        ensure!(camera, "camera_wake requires soma_url or organ_sender");
         cw.into_config()?;
     }
     if let Some(lvs) = p.live_video_stream {
-        ensure!(p.soma_url.is_some(), "live_video_stream requires soma_url");
+        ensure!(
+            camera,
+            "live_video_stream requires soma_url or organ_sender"
+        );
         lvs.into_config()?;
     }
     if let Some(ref url) = p.soma_url {
@@ -679,6 +693,12 @@ impl ResidentModel for Nano {
     }
     fn camera_wake(&self) -> Option<drive::perception::CameraWakeConfig> {
         self.provision.camera_wake.map(|cw| cw.into_config().expect("validated provision"))
+    }
+    fn organ_sender(&self) -> Option<iroh_base::EndpointId> {
+        self.provision
+            .organ_sender
+            .as_deref()
+            .map(|s| super::super::organ::parse_sender(s).expect("validated provision"))
     }
     fn soma_url(&self) -> Option<&str> {
         self.provision.soma_url.as_deref()
@@ -1487,6 +1507,23 @@ mod tests {
     fn provision_parses_and_validates_optional_soma_url() {
         let (def, _, _) = parse_provision(sample_provision("").as_bytes()).unwrap();
         assert_eq!(def.soma_url, None);
+
+        let id = iroh::MlDsa44SecretKey::from_seed(&[5; 32])
+            .unwrap()
+            .endpoint_id();
+        let mut eye = serde_json::from_str::<serde_json::Value>(&sample_provision("")).unwrap();
+        eye["organ_sender"] = id.to_string().into();
+        eye["camera_wake"] = serde_json::json!({});
+        eye["live_video_stream"] = serde_json::json!({});
+        let parsed = parse_provision(&serde_json::to_vec(&eye).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(parsed.organ_sender, Some(id.to_string()));
+        eye["soma_url"] = "http://127.0.0.1:8765".into();
+        assert!(parse_provision(&serde_json::to_vec(&eye).unwrap()).is_err());
+        eye.as_object_mut().unwrap().remove("soma_url");
+        eye["organ_sender"] = "invalid".into();
+        assert!(parse_provision(&serde_json::to_vec(&eye).unwrap()).is_err());
 
         let (ok, _, _) = parse_provision(
             sample_provision(r#", "soma_url": "http://127.0.0.1:8765""#).as_bytes(),
