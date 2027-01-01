@@ -1264,21 +1264,21 @@ fn navigation_isolates_compiler_targets_and_reports_conflict() {
         "    pub fn play(&self) -> u32 { 2 }\n",
         "}\n",
         "pub trait Carrier {\n",
-        "    type Output;\n",
-        "    fn take(self) -> Self::Output;\n",
+        "    type Output<K>;\n",
+        "    fn take(self) -> Self::Output<u8>;\n",
         "}\n",
         "pub struct Boxed;\n",
         "impl Carrier for Boxed {\n",
-        "    type Output = Alpha;\n",
-        "    fn take(self) -> Self::Output { Alpha }\n",
+        "    type Output<K> = Alpha;\n",
+        "    fn take(self) -> Self::Output<u8> { Alpha }\n",
         "}\n",
         "pub fn make() -> Boxed { Boxed }\n",
     );
     let provider_r2 = provider_r1
-        .replace("type Output = Alpha;", "type Output = Beta;")
+        .replace("type Output<K> = Alpha;", "type Output<K> = Beta;")
         .replace(
-            "fn take(self) -> Self::Output { Alpha }",
-            "fn take(self) -> Self::Output { Beta }",
+            "fn take(self) -> Self::Output<u8> { Alpha }",
+            "fn take(self) -> Self::Output<u8> { Beta }",
         );
 
     let scan = |commit, time, provider: &str| {
