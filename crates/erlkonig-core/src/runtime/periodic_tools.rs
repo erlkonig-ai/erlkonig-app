@@ -1610,18 +1610,25 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         }
 
-        // Verify code_search (lexical index) also sees the newly fetched function.
-        let beta_search = call_mcp_text(
-            &layout,
-            &mcp_url,
-            "code_search",
-            Some("private"),
-            r#"{"query":"beta_fetched_marker"}"#,
-        )?;
-        assert!(
-            beta_search.contains("beta_fetched_marker"),
-            "code_index should have indexed newly fetched commit: {beta_search}"
-        );
+        // Ingestion publishes before the separate code_index dispatch.
+        // Wait for both observations within the original fetch deadline.
+        loop {
+            let beta_search = call_mcp_text(
+                &layout,
+                &mcp_url,
+                "code_search",
+                Some("private"),
+                r#"{"query":"beta_fetched_marker"}"#,
+            )?;
+            if beta_search.contains("beta_fetched_marker") {
+                break;
+            }
+            if Instant::now() > fetch_deadline {
+                let _ = runtime.finish();
+                bail!("code_index never surfaced the fetched commit: {beta_search}");
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
 
         runtime.finish()?;
         Ok(())
