@@ -928,7 +928,10 @@ impl Runtime {
         // listens to a body's pushes rather than to Soma's HTTP capture.
         let mut organ_intake = None;
         if let Some(config) = control.room_hearing() {
-            let mut session = match room_hearing::prepare_session(&config, &app.node, &app.shared_storage, writer.id()) {
+            let mut session = match room_hearing::prepare_session(
+                &config, &app.node, &app.shared_storage, writer.id(),
+                prepared_discord_live.as_ref().map(|(_, live)| live),
+            ) {
                 Ok(session) => session,
                 Err(error) => { let _ = app.finish(); return Err(error); }
             };
@@ -4274,6 +4277,64 @@ mod tests {
         assert_eq!(inspected["runtime"]["room_hearing_reconnects"], 0);
         assert!(inspected["runtime"]["room_hearing_problem"].is_null());
         app.finish().unwrap(); release.send(()).unwrap(); handle.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires faculties/discord-hearing, no device or gateway"]
+    fn runtime_room_and_discord_share_voxtral_across_workspaces() -> Result<()> {
+        use faculties::{discord::live, storage::Storage};
+        let dir = tempfile::tempdir()?;
+        let layout = Layout::new(dir.path().join("data"));
+        std::fs::create_dir(&layout.dir)?;
+        let signer = init::prepare(&layout.bootstrap()).map_err(anyhow::Error::msg)?;
+        let host = signer.verifying_key();
+        let pile = faculties::storage::SharedPile::new(faculties::storage::open_pile_strict_as(
+            &layout.default_pile(), host,
+        )?);
+        let mut node = NodeStore::from_shared_pile(pile.clone(), signer.into())?;
+        let view = node.config()?;
+        node.create_workspace(&view, "Room")?;
+        let view = node.config()?;
+        node.create_workspace(&view, "Call")?;
+        let call = node.config()?.select_workspace("Call")?;
+        let models = call.routes[&faculties::schemas::models::COLLECTION_SCOPE_ID];
+        let storage = Storage::shared_from_pile(
+            layout.default_pile(), Some(layout.default_key()), pile.clone(), host,
+        );
+        let discord = live::prepare(
+            Some(storage.clone().with_workspace(call, host)),
+            Some("synthetic".into()),
+            live::LiveOptions {
+                guild: std::num::NonZeroU64::new(1),
+                voice_channel: std::num::NonZeroU64::new(2),
+                state_dir: Some(dir.path().join("discord-state")),
+                hear: true,
+                ..Default::default()
+            },
+        )?;
+        let node = Arc::new(Mutex::new(Some(node)));
+        let prepare = |transcribe: bool, s: &Storage, d| {
+            let config: RoomHearingConfig = serde_json::from_value(serde_json::json!({
+                "workspace":"Room", "soma_url":"http://127.0.0.1:9999",
+                "from":"listener", "to":"table", "transcribe":transcribe,
+                "silero_vad":{"PilePath":"/synthetic/vad.pile"},
+                "campplus":{"PilePath":"/synthetic/camp.pile"}
+            }))?;
+            room_hearing::prepare_session(&config, &node, s, host.into(), d)
+        };
+        let silent = prepare(false, &storage, Some(&discord))?;
+        assert!(!discord.shares_hearing_with(&silent));
+        let error = prepare(true, &storage, Some(&discord)).err().unwrap();
+        assert!(error.to_string().contains("same Models collection"));
+        let routed = storage.clone().with_host_models_collection(models);
+        assert!(!discord.shares_hearing_with(&prepare(true, &routed, None)?));
+        let room = prepare(true, &routed, Some(&discord))?;
+        assert!(discord.shares_hearing_with(&room));
+        assert_eq!(room.storage.selected_workspace().unwrap().label, "Room");
+        node.lock().unwrap().take().unwrap().close()?;
+        drop((silent, room, discord, routed));
+        storage.close()?;
+        pile.close().context("close test pile")
     }
 
     #[test]

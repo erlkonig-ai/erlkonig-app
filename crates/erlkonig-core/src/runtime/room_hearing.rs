@@ -153,20 +153,18 @@ pub(crate) fn prepare_session(
     node: &super::SharedNode,
     storage: &faculties::storage::Storage,
     signer: faculties::storage::NodeId,
+    discord: Option<&faculties::discord::live::Live>,
 ) -> Result<RoomHearingSession> {
     config.validate()?;
     let workspace = super::with_node(node, |n| n.config()?.select_workspace(&config.workspace))?;
+    let prepare = live::prepare;
     #[cfg(test)]
-    if config.runner.is_some() {
-        return live::prepare_validated(
-            storage.clone().with_workspace(workspace, signer),
-            config.options()?,
-        );
+    let prepare = if config.runner.is_some() { live::prepare_validated } else { prepare };
+    let mut session = prepare(storage.clone().with_workspace(workspace, signer), config.options()?)?;
+    if let Some(live) = discord {
+        live.share_hearing(&mut session)?;
     }
-    live::prepare(
-        storage.clone().with_workspace(workspace, signer),
-        config.options()?,
-    )
+    Ok(session)
 }
 pub(crate) fn spawn(
     config: RoomHearingConfig,
