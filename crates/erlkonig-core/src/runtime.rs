@@ -5292,8 +5292,10 @@ Connection: close
         assert!(queue.next().unwrap().is_none());
         let say_id = owner_discord
             .request_speech(
-                Some("200000000000000300"),
-                &channel_id.to_string(),
+                &faculties::discord::SayPlace::Channel {
+                    guild: Some("200000000000000300".to_owned()),
+                    channel: channel_id.to_string(),
+                },
                 "in-process speech",
                 &SpeechOptions::default(),
                 Some("host"),

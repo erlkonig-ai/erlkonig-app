@@ -524,7 +524,10 @@ fn discord_guest_say_stages_exact_request_visible_to_hosted_unsettled_speech() {
     assert!(res2.text.starts_with("queued say request "));
 
     // Verify both staged requests through hosted `unsettled_speech` (Astra's `52dd03b4` check!).
-    let pending = fx.hosted_ops.unsettled_speech("3001").unwrap();
+    let pending = fx
+        .hosted_ops
+        .unsettled_speech(&faculties::discord::SayPlace::channel("3001"))
+        .unwrap();
     assert_eq!(
         pending.len(),
         2,
@@ -550,6 +553,47 @@ fn discord_guest_say_stages_exact_request_visible_to_hosted_unsettled_speech() {
     assert!(second.options.clear_direction);
     assert_eq!(second.options.cfg_scale, Some(1.0));
     assert!(res2.text.contains(&format!("{:X}", second.request)));
+}
+
+/// A say for a room stages a request the hosted room speaker reads, and no
+/// voice channel's; a say at two places or none is refused like hosted
+/// `SayPlace`.
+#[test]
+fn discord_guest_say_to_a_room_reaches_only_that_room() {
+    let fx = DiscordFixture::new();
+    let said = fx
+        .call_guest(
+            SYM_SAY,
+            &json!({"room": "living-room", "text": "Tea is ready.", "persona": "speaker-one"}),
+        )
+        .unwrap();
+    assert!(
+        said.text.ends_with(" for room living-room\n"),
+        "{}",
+        said.text
+    );
+    let room = faculties::discord::SayPlace::Room("living-room".to_owned());
+    let pending = fx.hosted_ops.unsettled_speech(&room).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].text, "Tea is ready.");
+    assert!(said.text.contains(&format!("{:X}", pending[0].request)));
+    assert!(
+        fx.hosted_ops
+            .unsettled_speech(&faculties::discord::SayPlace::channel("3001"))
+            .unwrap()
+            .is_empty()
+    );
+    for both_or_neither in [
+        json!({"room": "living-room", "channel_id": "3001", "text": "x", "persona": "p"}),
+        json!({"text": "x", "persona": "p"}),
+        json!({"room": "living room", "text": "x", "persona": "p"}),
+        json!({"room": "living-room", "guild": "4001", "text": "x", "persona": "p"}),
+    ] {
+        assert!(
+            fx.call_guest(SYM_SAY, &both_or_neither).is_err(),
+            "{both_or_neither}"
+        );
+    }
 }
 
 #[test]
@@ -968,7 +1012,13 @@ fn discord_guest_compiles_with_default_rust_dep_kit_and_runs() {
         )
         .unwrap();
     assert!(said.text.starts_with("queued say request "));
-    assert_eq!(fx.hosted_ops.unsettled_speech("3001").unwrap().len(), 1);
+    assert_eq!(
+        fx.hosted_ops
+            .unsettled_speech(&faculties::discord::SayPlace::channel("3001"))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -1732,10 +1732,9 @@ fn read_messages(host: &Host) -> Result<String, String> {
 }
 
 fn say(host: &Host) -> Result<String, String> {
-    host.only_arguments(&["channel_id", "text", "persona", "guild", "options"])?;
-    let channel_id = host
-        .string("channel_id")?
-        .ok_or_else(|| "missing required argument `channel_id`".to_owned())?;
+    host.only_arguments(&["channel_id", "room", "text", "persona", "guild", "options"])?;
+    let channel_id = host.string("channel_id")?;
+    let room = host.string("room")?;
     let text = host
         .string("text")?
         .ok_or_else(|| "missing required argument `text`".to_owned())?;
@@ -1744,7 +1743,24 @@ fn say(host: &Host) -> Result<String, String> {
         .ok_or_else(|| "missing required argument `persona`".to_owned())?;
     let guild = host.string("guild")?;
 
-    validate_snowflake(&channel_id)?;
+    // Exactly one place: a voice channel, or a room (hosted `SayPlace`).
+    match (&channel_id, &room) {
+        (Some(channel_id), None) => {
+            validate_snowflake(channel_id)?;
+        }
+        (None, Some(_)) if guild.is_some() => return Err("a room has no Discord guild".to_owned()),
+        (None, Some(room)) => {
+            if room.is_empty()
+                || room.len() > 64
+                || !room
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                return Err(format!("the room {room:?} is not a plain name"));
+            }
+        }
+        _ => return Err("say at exactly one place: channel_id or room".to_owned()),
+    }
     if let Some(ref g) = guild {
         validate_snowflake(g)?;
     }
@@ -1784,8 +1800,16 @@ fn say(host: &Host) -> Result<String, String> {
     require_role(host, DISCORD_SCOPE_ID, "discord")?;
     let now = host.now_tai()?;
 
-    let mut fragment = channel_fragment(&channel_id)?;
-    let channel = fragment.root().expect("intrinsic channel has one root");
+    let mut fragment = Fragment::empty();
+    let channel = match channel_id.as_deref() {
+        Some(channel_id) => {
+            let anchor = channel_fragment(channel_id)?;
+            let id = anchor.root().expect("intrinsic channel has one root");
+            fragment += anchor;
+            Some(id)
+        }
+        None => None,
+    };
     let guild_id = match guild.as_deref() {
         Some(g) => {
             let anchor = guild_fragment(g)?;
@@ -1816,8 +1840,9 @@ fn say(host: &Host) -> Result<String, String> {
     let request = entity! { _ @
         metadata::tag*: tags,
         discord::says: says,
-        discord::channel: channel,
+        discord::channel?: channel,
         discord::guild?: guild_id,
+        discord::say_place?: room.as_deref(),
         discord::speech_direction?: direction.as_deref(),
         discord::speech_cfg_scale?: cfg_scale.map(f64::from),
         archive::author_name?: Some(persona.as_str()).filter(|p| !p.is_empty()),
@@ -1827,9 +1852,15 @@ fn say(host: &Host) -> Result<String, String> {
     fragment += request;
 
     host.stage_fragment(DISCORD_SCOPE_ID, &fragment)?;
-    Ok(format!(
-        "queued say request {request_id:X} for voice channel {channel_id}\n"
-    ))
+    Ok(match (channel_id, room) {
+        (Some(channel_id), _) => {
+            format!("queued say request {request_id:X} for voice channel {channel_id}\n")
+        }
+        (None, room) => format!(
+            "queued say request {request_id:X} for room {}\n",
+            room.unwrap_or_default()
+        ),
+    })
 }
 
 fn exclusive_status(host: &Host) -> Result<String, String> {
