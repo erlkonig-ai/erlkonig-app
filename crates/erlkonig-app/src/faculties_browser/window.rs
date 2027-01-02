@@ -3,7 +3,7 @@ use GORBIE::widgets::{Column, TableBuilder};
 use GORBIE::{prelude::CardCtx, state::StateId};
 use erlkonig_core::{
     faculties_browser::{
-        CollectionHandle, GrantedCollection, LocalWorkspace, PendingListing, ViewerInterest,
+        CollectionHandle, FilesView, GrantedCollection, LocalWorkspace, PendingListing, ViewerInterest,
         ViewerNode, ViewerWorker, WorkspaceAccess,
     },
     runtime::Runtime,
@@ -30,6 +30,8 @@ struct Observation {
     unavailable: usize,
     requested: Option<Workspace>,
     data: Option<Arc<WorkspaceObservation>>,
+    files_view: Option<Arc<FilesView>>,
+    files_view_unavailable: bool,
     file_status: Option<String>,
     error: Option<String>,
     invalidated: bool,
@@ -115,6 +117,35 @@ impl Source {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn current(&self, observed: &Observation) -> bool {
+        self.selected.is_some()
+            && observed.requested == self.selected
+            && observed.generation == self.generation.load(Ordering::Acquire)
+    }
+
+    // Keep the exact observation that supplied the clicked row. A subsequent
+    // refresh may already have published a different root at the same path.
+    fn open(&self, observed: &Observation, action: HostAction) -> Result<(), String> {
+        if !self.current(observed) {
+            return Err("Workspace selection changed.".into());
+        }
+        let Some((selected, files)) = observed.requested.as_ref().zip(observed.data.as_ref()) else {
+            return Err("No workspace data is available.".into());
+        };
+        if !files.loaded_context().contains(SourceKey::Files) {
+            return Err("Files are unavailable in this workspace.".into());
+        }
+        self.output.lock().unwrap_or_else(|e| e.into_inner()).file_status = Some("Opening file…".into());
+        self.sender
+            .send(Request::File {
+                generation: observed.generation,
+                selected: selected.clone(),
+                files: files.clone(),
+                action,
+            })
+            .map_err(|_| "The viewer worker is unavailable.".to_owned())
     }
     fn reconcile(&mut self, observed: &Observation) {
         if observed.generation != self.generation.load(Ordering::Acquire) { return; }
@@ -236,11 +267,25 @@ fn observe(
             pollster::block_on(WorkspaceObservation::observe_tracked_as(pile, signer, &choice.routes, tracker.clone()))
                 .map_err(|error| std::io::Error::other(error).into())
         }).map_err(|_| "These views are unavailable on this device. Waiting for local data.".to_owned())?;
+        // The guest runs on this worker, outside the node borrow. Its rows
+        // and any subsequent Open share the same immutable Files observation.
+        let files_view = if let Some(files) = data.loaded_context().dataset(SourceKey::Files) {
+            match node.files_view(choice, files.facts, files.reader, &tracker, cancelled) {
+                Ok(view) => view.map(Arc::new),
+                Err(_) => {
+                    result.files_view_unavailable = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         node.revalidate(choice, cancelled).map_err(|_| {
             result.invalidated = true;
             "Workspace changed; choose it again.".to_owned()
         })?;
         result.data = Some(Arc::new(data.with_presentation_revision(serial)));
+        result.files_view = files_view;
         Ok(())
     })();
     if let Err(error) = read { result.error = Some(error); result.data = None; }
@@ -483,41 +528,41 @@ impl Host for WorkspaceHost {
             &mut dyn FnMut(HostAction) -> Result<(), String>,
         ),
     ) {
-        let (selected, observed, generation, sender, output) = {
-            let source = self.0.read(ctx);
-            (
-                source.selected.clone(),
-                source.snapshot(),
-                source.generation.load(Ordering::Acquire),
-                source.sender.clone(),
-                source.output.clone(),
-            )
-        };
-        let Some(selected) = selected else {
-            return;
-        };
-        if observed.generation != generation || observed.requested.as_ref() != Some(&selected) {
+        let source = self.0.read(ctx);
+        let observed = source.snapshot();
+        if !source.current(&observed) {
             return;
         }
-        let Some(data) = observed.data else {
+        let Some(data) = &observed.data else {
             return;
         };
-        let mut open = |action: HostAction| {
-            if !data.loaded_context().contains(SourceKey::Files) {
-                return Err("Files are unavailable in this workspace.".into());
-            }
-            output.lock().unwrap_or_else(|e| e.into_inner()).file_status = Some("Opening file…".into());
-            sender
-                .send(Request::File {
-                    generation,
-                    selected: selected.clone(),
-                    files: data.clone(),
-                    action,
-                })
-                .map_err(|_| "The viewer worker is unavailable.".to_owned())
-        };
-        render(ctx, data.loaded_context(), generation, &mut open);
+        render(ctx, data.loaded_context(), observed.generation, &mut |action| source.open(&observed, action));
     }
+}
+
+/// Rows come from the selected reader. Only the host creates buttons and
+/// chooses the action. A rollback to the same revision has a new selection ID.
+fn files_view_ui(ui: &mut egui::Ui, generation: u64, view: &FilesView) -> Option<HostAction> {
+    let mut action = None;
+    ui.push_id(("files_imports", generation, view.selection_id, view.revision_id), |ui| {
+        ui.heading("Recent file imports");
+        ui.small("Up to 20 shown. Browse Files for the full import history.");
+        if view.rows.is_empty() {
+            ui.label("The selected view returned no imports.");
+        }
+        for (index, row) in view.rows.iter().enumerate() {
+            ui.push_id((row.import, row.root, index), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("OPEN ↗").clicked() {
+                        action = Some(HostAction::Entity(row.root));
+                    }
+                    ui.add(egui::Label::new(&row.label).truncate())
+                        .on_hover_text(format!("{}\nImport {:X}\nRoot {:X}", row.label, row.import, row.root));
+                });
+            });
+        }
+    });
+    action
 }
 
 pub(crate) fn format_workspace_access(access: Option<&WorkspaceAccess>) -> String {
@@ -687,6 +732,21 @@ pub(super) fn notebook(
             } else if source.selected.is_some() && observed.error.is_none() {
                 ctx.label("Loading views…");
             }
+            if source.current(&observed) && let Some(data) = &observed.data {
+                if observed.files_view_unavailable {
+                    ctx.label("The selected import view is unavailable. You can still browse Files.");
+                }
+                if let Some(view) = &observed.files_view {
+                    for note in data.loaded_context().notes(SourceKey::Files) {
+                        ctx.ui_mut().small(format!("Showing what is here: {note}"));
+                    }
+                    if let Some(action) = files_view_ui(ctx.ui_mut(), observed.generation, view)
+                        && let Err(error) = source.open(&observed, action)
+                    {
+                        ctx.label(error);
+                    }
+                }
+            }
             if let Some(status) = &observed.file_status { ctx.label(status); }
         });
         viewer::compose_hosted(nb, Target::Dashboard, WorkspaceHost(source));
@@ -851,6 +911,69 @@ mod tests {
         assert!(source.snapshot().data.is_none());
     }
 
+    fn find_text_pos(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    #[test]
+    fn held_open_stays_with_the_displayed_import_and_selection() {
+        use erlkonig_core::faculties_browser::FilesViewRow;
+        let ctx = egui::Context::default();
+        let id = || Workspace::new("fixture").id;
+        let (selection, revision, import, root) = (id(), id(), id(), id());
+        let view = |selection_id, revision_id, import, root| FilesView {
+            selection_id,
+            revision_id,
+            rows: vec![FilesViewRow { import, root, label: "invoice.txt".into() }],
+        };
+        let first = view(selection, revision, import, root);
+        let other = view(id(), id(), import, root);
+        let rollback = view(id(), revision, import, root);
+        let frame = |generation, shown: &FilesView, events| {
+            let mut action = None;
+            let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                action = files_view_ui(ui, generation, shown);
+            });
+            let button = find_text_pos(&output.shapes, "OPEN ↗").expect("visible OPEN");
+            (button, action)
+        };
+        let press = |next_generation, next: &FilesView, intermediate: Option<&FilesView>| {
+            let (pos, _) = frame(1, &first, vec![]);
+            let pointer = |pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                },
+            ];
+            assert!(frame(1, &first, pointer(true)).1.is_none());
+            if let Some(between) = intermediate {
+                assert!(frame(1, between, vec![]).1.is_none());
+            }
+            // Same label and screen position, even when the action has changed.
+            assert_eq!(frame(next_generation, next, vec![]).0, pos);
+            frame(next_generation, next, pointer(false)).1
+        };
+        assert_eq!(press(1, &first, None), Some(HostAction::Entity(root)));
+        assert_eq!(press(1, &view(selection, revision, import, root), None), Some(HostAction::Entity(root)));
+        assert_eq!(press(1, &view(selection, revision, import, id()), None), None);
+        assert_eq!(press(1, &view(selection, revision, id(), root), None), None);
+        assert_eq!(press(2, &first, None), None);
+        assert_eq!(press(1, &other, None), None);
+        assert_eq!(press(1, &rollback, Some(&other)), None);
+        // A fast replacement and rollback can occur entirely between paints.
+        assert_eq!(press(1, &rollback, None), None);
+        assert_eq!(press(1, &first, None), Some(HostAction::Entity(root)));
+    }
+
     #[test]
     fn workspace_picker_table_selects_in_one_click_without_refresh_button() {
         let ctx = egui::Context::default();
@@ -879,19 +1002,6 @@ mod tests {
                 unknown: 1,
             },
         );
-
-        let find_text_pos = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Pos2> {
-            fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
-                match shape {
-                    egui::Shape::Text(t) if t.galley.text() == needle => {
-                        Some(t.pos + t.galley.size() * 0.5)
-                    }
-                    egui::Shape::Vec(children) => children.iter().find_map(|c| walk(c, needle)),
-                    _ => None,
-                }
-            }
-            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
-        };
 
         let observed = Observation {
             ready: true,
