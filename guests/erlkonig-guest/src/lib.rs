@@ -76,6 +76,8 @@ const OP_EMIT_BEFORE_COMMIT: u32 = 26;
 const OP_ATTR_VALUE_ENTITIES_FROM: u32 = 27;
 const OP_NODE_AUTHOR_KEY: u32 = 28;
 const OP_TEXT_SEARCH: u32 = 29;
+// First u32 of trible genid 3DC7D014EA89CAE59939B85B0F2332E4.
+const OP_VIEW_FILE: u32 = 0x3DC7_D014;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -416,6 +418,16 @@ impl Host {
     /// Blobs that facts this call has read name.
     pub fn texts(&self) -> HostTexts<'_> {
         HostTexts { host: self }
+    }
+
+    /// Offer an OPEN row to the Files view. The host checks both IDs together
+    /// and keeps at most 20 rows, each with a label of up to 4096 UTF-8 bytes.
+    /// No row is published until the companion returns an empty success.
+    pub fn view_file(&self, import: Id, root: Id, label: &str) -> Result<(), String> {
+        let request = [&import[..], &root[..], label.as_bytes()].concat();
+        self.call(OP_VIEW_FILE, &request)
+            .map(|_| ())
+            .ok_or_else(|| self.host_error())
     }
 
     /// Say something beside the result.
