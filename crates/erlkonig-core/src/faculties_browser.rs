@@ -1,13 +1,16 @@
 //! The viewer borrows the application's already-loaded NodeStore.
-//! No path-based open, signer reload, peer, or independent storage lifetime.
+//! The shared faculty loader retains its normal signer and trust checks.
 use anyhow::{Result, bail};
+use faculties::storage::{FactArchive, Storage};
+use crate::loaded_faculty::{self, FACULTY_SCOPE_ID, FACULTY_SELECTION_SCOPE_ID, WorkspaceFacultyRuntime};
+pub use crate::loaded_faculty::{FilesView, FilesViewRow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}, TryLockError};
 use std::time::Duration;
 use triblespace::core::capability::QuorumOutcome;
 use triblespace::core::collection::observed_store::DependencyTracker;
 use triblespace::core::collection::{
-    ACTION_READ, ACTION_WRITE, collection_action_is_admitted_by_descriptor,
+    ACTION_READ, ACTION_WRITE, CollectionRecordSelector, collection_action_is_admitted_by_descriptor,
 };
 use triblespace::core::id::Id;
 use triblespace::core::repo::pile::{Pile, PileSnapshot};
@@ -40,6 +43,8 @@ pub struct ViewerNode {
     pub(crate) node: SharedNode,
     pub(crate) shutdown: tokio::sync::watch::Receiver<bool>,
     pub(crate) interests: ViewerInterests,
+    pub(crate) storage: Storage,
+    pub(crate) faculty_runtime: Arc<WorkspaceFacultyRuntime>,
 }
 
 
@@ -253,6 +258,54 @@ impl ViewerNode {
         })
     }
 
+    /// On the observation worker, after releasing the workspace borrow. The
+    /// facts and reader belong to the same Files dataset retained for OPEN.
+    pub fn files_view(
+        &self,
+        selected: &Workspace,
+        facts: &FactArchive,
+        reader: &PileSnapshot,
+        tracker: &DependencyTracker,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<FilesView>> {
+        let (Some(&definitions), Some(&selections)) = (
+            selected.routes.get(&FACULTY_SCOPE_ID),
+            selected.routes.get(&FACULTY_SELECTION_SCOPE_ID),
+        ) else {
+            return Ok(None);
+        };
+        // Even a missing or disabled reader must wake on the first pin.
+        // Live catalog reads inside the loader do not pass through our observer.
+        {
+            let mut reads = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            reads.capability_proofs = true;
+            reads.records.extend([definitions, selections].map(CollectionRecordSelector::Collection));
+        }
+        let signer = self.with_node(&cancelled, |node| {
+            if node.config()?.runtime_workspace(selected.id)?.as_ref() != Some(selected) {
+                bail!("Workspace changed; choose it again.");
+            }
+            Ok(node.writer.id())
+        })?;
+        let storage = self.storage.clone().with_workspace(selected.clone(), signer);
+        let observed = ObservedStore::with_tracker(reader.clone(), tracker.clone());
+        // Loading can itself consult the owner for current trust. Neither
+        // the owner nor the read-set lock may span loading or invocation.
+        let view = loaded_faculty::files_view(
+            self.faculty_runtime.as_ref(), selected.id, &storage, facts, &observed,
+        )?;
+        if view.is_some() {
+            let current = self.snapshot(&cancelled)?;
+            storage.validate_workspace_in(&current)?;
+            let reads = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if current.changes_for(reader, &reads) != StoreChanges::NONE {
+                bail!("Files view changed during observation.");
+            }
+        }
+        if self.is_stopping() || cancelled() { bail!("The viewer request was cancelled."); }
+        Ok(view)
+    }
+
     /// The full selected value, not just its id, must still be current while
     /// the owner's borrow is held. Never call an external opener in this scope.
     pub fn with_workspace<T>(
@@ -302,10 +355,17 @@ impl ViewerNode {
 
     #[cfg(test)]
     fn scratch(node: crate::node_store::NodeStore) -> Self {
+        Self::test_reader(Arc::new(Mutex::new(Some(node))))
+    }
+
+    #[cfg(test)]
+    fn test_reader(node: SharedNode) -> Self {
         Self {
-            node: Arc::new(Mutex::new(Some(node))),
+            node,
             shutdown: tokio::sync::watch::channel(false).1,
             interests: Default::default(),
+            storage: Storage::shared(Default::default(), None),
+            faculty_runtime: Arc::new(WorkspaceFacultyRuntime::with_host_trusted_collections([])),
         }
     }
 }
@@ -336,8 +396,7 @@ mod tests {
         let bootstrap = Bootstrap::new(dir.path());
         let signer = init::prepare(&bootstrap).unwrap();
         let node = NodeStore::open(&bootstrap.pile, signer).unwrap();
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode { node: Arc::new(Mutex::new(Some(node))), shutdown: receiver, interests: Default::default() };
+        let reader = ViewerNode::scratch(node);
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, notifications) = std::sync::mpsc::channel();
         let interest = reader.watch(stop.clone(), move |generation, serial| {
@@ -393,8 +452,7 @@ mod tests {
         let bootstrap = Bootstrap::new(dir.path());
         let signer = init::prepare(&bootstrap).unwrap();
         let node = NodeStore::open(&bootstrap.pile, signer).unwrap();
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode { node: Arc::new(Mutex::new(Some(node))), shutdown: receiver, interests: Default::default() };
+        let reader = ViewerNode::scratch(node);
         let (sender, notifications) = std::sync::mpsc::channel();
         let interest = reader.watch(Arc::new(AtomicBool::new(false)), move |generation, serial| {
             sender.send((generation, serial)).unwrap();
@@ -411,17 +469,15 @@ mod tests {
 
     #[test]
     fn closed_owner_is_never_bootstrapped() {
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode { node: Arc::new(Mutex::new(None)), shutdown: receiver, interests: Default::default() };
+        let reader = ViewerNode::test_reader(Arc::new(Mutex::new(None)));
         assert!(reader.config(|| false).is_err());
     }
 
     #[test]
     fn waiting_for_a_busy_owner_remains_cancellable() {
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
         let shared = Arc::new(Mutex::new(None));
         let held = shared.lock().unwrap();
-        let reader = ViewerNode { node: shared.clone(), shutdown: receiver, interests: Default::default() };
+        let reader = ViewerNode::test_reader(shared.clone());
         let calls = std::sync::atomic::AtomicUsize::new(0);
         assert!(reader.config(|| calls.fetch_add(1, Ordering::Relaxed) > 0).is_err());
         assert!(calls.load(Ordering::Relaxed) >= 2);
@@ -439,8 +495,7 @@ mod tests {
         let view = node.config().unwrap();
         let second = node.create_workspace(&view, "Design").unwrap();
         let shared = Arc::new(Mutex::new(Some(node)));
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode { node: shared.clone(), shutdown: receiver, interests: Default::default() };
+        let reader = ViewerNode::test_reader(shared.clone());
         assert!(Arc::ptr_eq(&shared, &reader.node));
         let view = reader.config(|| false).unwrap();
         let selected = view.workspace(first).unwrap().unwrap();
@@ -473,14 +528,59 @@ mod tests {
             bootstrap.key.with_file_name(triblespace::core::signing_key_file::switch::RETIRED_NAME),
             dir.path().join("offline"),
         ).unwrap();
-        let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode { node: Arc::new(Mutex::new(Some(node))), shutdown, interests: Default::default() };
+        let reader = ViewerNode::scratch(node);
         reader.revalidate(&selected, || false).unwrap();
         reader.with_workspace(&selected, || false, |_, key| {
             assert_eq!(key.author(), faculties::storage::Author::Keyed(expected));
             Ok(())
         }).unwrap();
         reader.node.lock().unwrap().take().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn files_view_tracks_an_empty_selection_on_the_borrowed_pile() -> Result<()> {
+        use triblespace::core::collection::Collection;
+        let dir = tempfile::tempdir()?;
+        let bootstrap = Bootstrap::new(dir.path());
+        let signer = init::prepare(&bootstrap).unwrap();
+        let mut node = NodeStore::open(&bootstrap.pile, signer)?;
+        let config = node.config()?;
+        let id = node.create_direct_workspace(&config, "Files", None)?;
+        let selected = node.config()?.runtime_workspace(id)?.unwrap();
+        let storage = Storage::shared_from_pile(
+            bootstrap.pile, Some(bootstrap.key), node.pile.clone(), node.writer.host(),
+        );
+        let mut viewer = ViewerNode::scratch(node);
+        viewer.storage = storage;
+        let before = viewer.snapshot(|| false)?;
+        let root = selected.routes[&FACULTY_SELECTION_SCOPE_ID];
+        let collection = Collection::open(&before, root)?;
+        let facts = faculties::storage::stored_canonical_facts_view(&before, collection)?;
+        let tracker = DependencyTracker::default();
+        let observe = |workspace: &Workspace, cancelled| {
+            viewer.files_view(workspace, &facts, &before, &tracker, || cancelled)
+        };
+        assert!(observe(&selected, true).is_err());
+        let mut stale = selected.clone();
+        stale.label.push('!');
+        assert!(observe(&stale, false).is_err());
+        assert!(observe(&selected, false)?.is_none());
+        let (sender, notifications) = std::sync::mpsc::channel();
+        let interest = viewer.watch(Arc::new(AtomicBool::new(false)), move |g, n| {
+            sender.send((g, n)).unwrap();
+        })?;
+        viewer.arm(&interest, 1, 2, Some(before.clone()), Some(viewer.config(|| false)?),
+            tracker, || false)?;
+        interest.check(Some(&before), false);
+        assert!(notifications.try_recv().is_err());
+        loaded_faculty::select_workspace_tool(
+            &viewer.storage, collection, "files_imports", None, &[],
+        )?;
+        interest.check(Some(&viewer.snapshot(|| false)?), false);
+        assert_eq!(notifications.try_recv()?, (1, 2));
+        viewer.storage.close()?;
+        viewer.node.lock().unwrap().take().unwrap().close()?;
+        Ok(())
     }
 
     #[test]
@@ -569,12 +669,7 @@ mod tests {
         workspace.routes.insert(fucid().forget(), missing_coll);
 
         let shared = Arc::new(Mutex::new(Some(node)));
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        let reader = ViewerNode {
-            node: shared.clone(),
-            shutdown: receiver,
-            interests: Default::default(),
-        };
+        let reader = ViewerNode::test_reader(shared.clone());
         let tracker = DependencyTracker::default();
         let map = reader
             .workspace_access(&[workspace.clone()], &tracker, || false)
