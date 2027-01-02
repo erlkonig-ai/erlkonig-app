@@ -902,7 +902,7 @@ fn incomplete_spawn_during_resident_authorization_releases_the_slot() -> Result<
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    let error = residents.reconcile(&placed, &publisher, host).unwrap_err();
+    let error = residents.reconcile(&placed).unwrap_err();
     assert!(format!("{error:#}").contains("read Spawn Rank9"), "{error:#}");
     assert_eq!(model.0.binds.load(Ordering::Acquire), 0);
     assert!(residents.names().is_empty(), "failed opening occupied the only slot");
@@ -955,7 +955,7 @@ fn incomplete_spawn_during_resident_authorization_prepares_when_maintenance_enab
         assert!(
             !residents.needs_attention(),
             "resident exited early: {:?}",
-            residents.reconcile(&placed, &publisher, host)
+            residents.reconcile(&placed)
         );
         thread::sleep(Duration::from_millis(20));
     }

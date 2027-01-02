@@ -158,8 +158,9 @@ impl Stops {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum LifeEnd {
+    RolloverStopped(String),
     Stopped,
     ContextFull { run: Id },
 }
@@ -257,7 +258,7 @@ impl Residents {
             .any(|worker| worker.join.as_ref().is_some_and(JoinHandle::is_finished))
     }
 
-    pub fn reconcile(&mut self, placed: &Placed, spawn: &Spawn, host: HostKey) -> Result<bool> {
+    pub fn reconcile(&mut self, placed: &Placed) -> Result<bool> {
         let mut failures = Vec::new();
         let mut evicted_context_full = false;
         self.workers.retain_mut(|worker| {
@@ -270,28 +271,16 @@ impl Residents {
             if worker.join.as_ref().is_some_and(JoinHandle::is_finished) {
                 match join_worker(worker) {
                     Ok(LifeEnd::Stopped) => {}
-                    Ok(LifeEnd::ContextFull { run }) => {
+                    Ok(LifeEnd::RolloverStopped(why)) => {
                         if current {
-                            match spawn.show(&worker.name).and_then(|view| {
-                                faculties::spawn::operations::next_context_due(&view, run, host)
-                                    .map(|_| ())
-                                    .map_err(|why| anyhow::anyhow!(why))
-                            }) {
-                                Ok(()) => {
-                                    // Evict the finished context so this placement pass
-                                    // re-samples `placed` and launches a fresh continuation
-                                    // from the updated Archive tail via `resume_with_fit`.
-                                    evicted_context_full = true;
-                                    return false;
-                                }
-                                Err(error) => {
-                                    failures.push(format!(
-                                        "{}: context-limit rollover stopped: {error:#}",
-                                        worker.name
-                                    ));
-                                }
-                            }
+                            failures.push(format!("{}: context-limit rollover stopped: {why}", worker.name));
                         }
+                    }
+                    Ok(LifeEnd::ContextFull { .. }) => {
+                        // The worker checked the rollover guard on its retirement
+                        // snapshot. Re-sample placement for the new Archive tail.
+                        evicted_context_full |= current;
+                        return false;
                     }
                     Err(error) => {
                         failures.push(format!("{}: {error:#}", worker.name));
@@ -843,6 +832,7 @@ fn live(
         }
         Ok(())
     })();
+    let mut blocked = None;
     let retire = || -> Result<()> {
         if made_live || started.is_some() {
             let current = spawn.show(&placement.name)?;
@@ -855,34 +845,23 @@ fn live(
             if !successor && !faculties::spawn::operations::is_running(&launcher.state(&unit)?) {
                 people.retire(&format!("{person:x}"))?;
             }
+            // The same post-settlement read that checks for a successor can
+            // decide rollover. A second read after consuming the join handle
+            // could strand a finished worker on a transient index gap.
+            if let Ok(LifeEnd::ContextFull { run }) = &result
+                && settled.is_ok()
+                && !stop.flag().load(Ordering::Acquire)
+            {
+                // A guard refusal is a clean end. Only a still-current
+                // declaration should report it, never shutdown or drain.
+                blocked = faculties::spawn::operations::next_context_due(&current, *run, host).err();
+            }
         }
         Ok(())
     };
-    let mut retired = retire();
-    // A pre-start coverage gap is retryable once the person has been retired.
-    // Keep ownership of that cleanup until indexed reads can actually do it.
-    // Each attempt rechecks the successor and host unit before changing state.
-    if started.is_none() && result.as_ref().is_err_and(Opening::incomplete) {
-        let mut delay = std::time::Duration::from_millis(250);
-        while let Err(error) = &retired {
-            if !error.is::<faculties::storage::IncompleteAttachedRead>()
-                || stop.flag().load(Ordering::Acquire)
-            {
-                break;
-            }
-            if delay == std::time::Duration::from_millis(250) {
-                eprintln!(
-                    "{}: waiting for indexed retirement after incomplete opening: {error:#}",
-                    placement.name
-                );
-            }
-            std::thread::sleep(delay);
-            retired = retire();
-            delay = (delay * 2).min(std::time::Duration::from_secs(2));
-        }
-    }
+    let retired = retire_after_life(&placement.name, stop, started, &result, &settled, retire);
     match (result, settled, retired) {
-        (result, Ok(()), Ok(())) => result,
+        (result, Ok(()), Ok(())) => blocked.map_or(result, |why| Ok(LifeEnd::RolloverStopped(why))),
         (result, settled, retired) => anyhow::bail!(
             "{}",
             [result.map(|_| ()), settled, retired]
@@ -892,6 +871,32 @@ fn live(
                 .collect::<Vec<_>>()
                 .join("; ")
         ),
+    }
+}
+
+// Retry only a typed incomplete read during retirement. Never repeat the
+// publication of a run end. Recheck the successor and host on each attempt.
+fn retire_after_life(
+    name: &str,
+    stop: &ResidentStop,
+    started: Option<Id>,
+    result: &Result<LifeEnd>,
+    settled: &Result<()>,
+    mut retire: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let retry = (started.is_none() && result.as_ref().is_err_and(Opening::incomplete))
+        || (settled.is_ok() && matches!(result, Ok(LifeEnd::ContextFull { .. })));
+    let mut delay = std::time::Duration::from_millis(250);
+    loop {
+        let Err(error) = retire() else { return Ok(()) };
+        if !retry || !super::incomplete_read(&error) || stop.flag().load(Ordering::Acquire) {
+            return Err(error);
+        }
+        if delay == std::time::Duration::from_millis(250) {
+            eprintln!("{name}: waiting for indexed retirement: {error:#}");
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(std::time::Duration::from_secs(2));
     }
 }
 
@@ -943,6 +948,42 @@ mod publication_tests {
     use super::*;
     use triblespace::core::repo::{KeyedCommitRead, SnapshotSource};
     use triblespace::core::{signing::SCHEME_ML_DSA_44, signing_key_file};
+
+    #[test]
+    fn full_context_retries_only_incomplete_retirement_after_successful_settlement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pile = dir.path().join("embedded.pile");
+        let key = dir.path().join("self.key");
+        std::fs::File::create(&pile)?;
+        signing_key_file::init_typed(&key, SCHEME_ML_DSA_44)?;
+        let storage = Storage::new(pile, Some(key));
+        let run = genid().id;
+        publish(&storage, realises_fragment(run, genid().id), || {})?;
+        let root = storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            storage.open_collection_read_as(writer.store(), schema::DEFAULT_SCOPE_ID, &node, runtime)
+        })?;
+        let gap = || {
+            anyhow::Error::new(faculties::storage::IncompleteAttachedRead {
+                unread: root.cover([triblespace::core::inline::Inline::new([7; 32])]),
+            })
+            .context("read Spawn Rank9 collection")
+        };
+        let full = Ok(LifeEnd::ContextFull { run });
+        let stop = ResidentStop::default();
+        let attempt = |settled: Result<()>, error: anyhow::Error| {
+            let mut first = Some(error);
+            retire_after_life("fixture", &stop, Some(run), &full, &settled, || {
+                first.take().map_or(Ok(()), Err)
+            })
+        };
+        attempt(Ok(()), gap())?;
+        assert!(attempt(Err(anyhow::anyhow!("end publication failed")), gap()).is_err());
+        assert!(attempt(Ok(()), anyhow::anyhow!("write failed")).is_err());
+        stop.cancel();
+        assert!(attempt(Ok(()), gap()).is_err());
+        storage.close()
+    }
 
     #[test]
     fn embedded_run_flushes_under_the_active_key_without_a_legacy_secret() -> Result<()> {

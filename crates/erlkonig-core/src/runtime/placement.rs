@@ -1689,7 +1689,7 @@ fn observe_at(
     #[cfg(feature = "embedded-drive")]
     let (placed, sampled_placed, host_id, mut watch_deps) = {
         let (placed, sampled_placed, host_id, watch_deps) = placed?;
-        if residents.reconcile(&placed, spawn, host)? {
+        if residents.reconcile(&placed)? {
             // An embedded resident settled ContextFull and was evicted after joining
             // its final Archive publication; re-sample `placed` so the start loop
             // below launches from the fresh tail rather than the pre-exit snapshot.
