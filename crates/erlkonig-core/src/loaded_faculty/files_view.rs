@@ -52,7 +52,23 @@ pub fn files_view<R: StoreRead + Clone>(
     {
         bail!("Files view workspace mismatch");
     }
-    let Some(revision) = active_workspace_tools(storage)?.remove(READER) else {
+    // Check route admission first. Even absence must be observed through the
+    // viewer's tracked snapshot so an arriving selection can refresh the card.
+    let live = active_workspace_tools(storage)?.remove(READER);
+    // The catalog is live. Check the same head, grants and definition on the
+    // displayed snapshot, including a rollback to identical executable bytes.
+    let definitions = stored_canonical_facts_complete(snapshot, Collection::open(snapshot, defs)?)?;
+    let selections = if sels == defs {
+        definitions.clone()
+    } else {
+        stored_canonical_facts_complete(snapshot, Collection::open(snapshot, sels)?)?
+    };
+    let observed =
+        resolve_selections(snapshot, defs, definitions, sels, selections)?.remove(READER);
+    if observed != live {
+        bail!("Files reader changed since this observation");
+    }
+    let Some(revision) = observed else {
         return Ok(None);
     };
     let pin = revision
@@ -63,19 +79,6 @@ pub fn files_view<R: StoreRead + Clone>(
         bail!("Files view requires a read-only Files reader");
     }
     let host = prepare_scoped_host_with_access(workspace_id, storage, &revision, false)?;
-    // The catalog is live. Check the same head, grants and definition on the
-    // displayed snapshot, including a rollback to identical executable bytes.
-    let definitions = stored_canonical_facts_complete(snapshot, Collection::open(snapshot, defs)?)?;
-    let selections = if sels == defs {
-        definitions.clone()
-    } else {
-        stored_canonical_facts_complete(snapshot, Collection::open(snapshot, sels)?)?
-    };
-    if resolve_selections(snapshot, defs, definitions, sels, selections)?.get(READER)
-        != Some(&revision)
-    {
-        bail!("Files reader changed since this observation");
-    }
     let handler = runtime.load(&revision, storage)?;
     if handler.revision_id() != revision.revision_id {
         bail!("loaded Files reader revision mismatch");
@@ -197,5 +200,88 @@ impl FilesViewRequest<'_> {
             bail!("Files view failed a callback or returned unexpected output");
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_success_exposes_files_rows() -> Result<()> {
+        let first = entity! { metadata::tag: &KIND_FILE };
+        let second = entity! { metadata::tag: &KIND_DIRECTORY };
+        let root = first.root().unwrap();
+        let other = second.root().unwrap();
+        let mut data = entity! { metadata::tag: &KIND_IMPORT, file::root: &root };
+        let import = data.root().unwrap();
+        data += first;
+        data += second;
+        data += entity! { metadata::tag: &KIND_IMPORT, file::root: &other };
+        let facts = FactArchive::new(vec![data.facts().into()]);
+        let request = FilesViewRequest {
+            workspace_id: genid().id,
+            facts: &facts,
+            read: &|_| panic!("no blob projected"),
+        };
+        let row = |id: Id, label: &[u8]| [&import[..], &id[..], label].concat();
+        let good = row(root, &vec![b'a'; 4096]);
+        let rows = request.collect(|op| {
+            for _ in 0..20 {
+                op(OP_VIEW_FILE, &good).unwrap();
+            }
+            Ok(Vec::new())
+        })?;
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[0].root, root);
+        assert_eq!(rows[0].import, import);
+        assert_eq!(rows[0].label.len(), 4096);
+
+        for (opcode, bad) in [
+            (OP_VIEW_FILE, row(other, b"wrong pairing")),
+            (OP_VIEW_FILE, row(root, &[0xff])),
+            (OP_VIEW_FILE, row(root, &vec![b'a'; 4097])),
+            (OP_VIEW_FILE, vec![0; 31]),
+            (OP_PUT_BLOB, vec![]),
+            (OP_STAGE_INTRINSIC, vec![]),
+            (OP_STAGE_ROOTED, vec![]),
+            (OP_TRY_GET_BLOB, vec![0; 32]),
+            (OP_LEAF_PATTERN_SATISFIED, [&other[..], &[0; 99]].concat()),
+        ] {
+            let result = request.collect(|op| {
+                op(OP_VIEW_FILE, &good).unwrap();
+                assert!(op(opcode, &bad).is_err());
+                assert!(op(OP_VIEW_FILE, &good).is_err());
+                Ok(Vec::new()) // Deliberately ignore both failures.
+            });
+            assert!(result.is_err());
+        }
+        assert!(
+            request
+                .collect(|op| {
+                    for _ in 0..21 {
+                        let _ = op(OP_VIEW_FILE, &good);
+                    }
+                    Ok(Vec::new())
+                })
+                .is_err()
+        );
+        assert!(
+            request
+                .collect(|op| {
+                    op(OP_VIEW_FILE, &good).unwrap();
+                    bail!("late guest failure")
+                })
+                .is_err()
+        );
+        assert!(
+            request
+                .collect(|op| {
+                    op(OP_VIEW_FILE, &good).unwrap();
+                    Ok(b"not another text output".to_vec())
+                })
+                .is_err()
+        );
+        Ok(())
     }
 }

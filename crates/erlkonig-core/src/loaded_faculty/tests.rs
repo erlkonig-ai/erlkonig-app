@@ -5161,3 +5161,77 @@ fn hello(host: &abi::Host) -> Result<String, String> {
         &[("lib.rs", source), ("abi.rs", RUST_PILE_GUEST_ABI_RS.into())], scratch,
     )?)
 }
+
+#[test]
+fn files_view_rechecks_live_consent_and_the_observed_selection_head() -> Result<()> {
+    use faculties::schemas::files::DEFAULT_SCOPE_ID as FILES;
+
+    let f = Fixture::new();
+    let definitions = f.private_collection("view-definitions");
+    let selections = f.private_collection("view-selections");
+    let data = f.private_collection("view-files");
+    let storage = f.storage.clone().with_collections(BTreeMap::from([
+        (FACULTY_SCOPE_ID, definitions.handle()),
+        (FACULTY_SELECTION_SCOPE_ID, selections.handle()),
+        (FILES, data.handle()),
+    ]));
+    // A real, trusted HostBytes entry without a companion. Discovery must
+    // neither call the tool in its place nor bypass trust for a cached module.
+    let image = staging_guest(&f._dir.path().join("view-guest"))?;
+    let build = hex::encode(image.build_inputs.as_bytes());
+    let digest = hex::encode(image.artifact_resource.as_bytes());
+    let publish = |required: &[Id], writes: &[Id]| {
+        publish_tool_revision_with_writes(
+            &storage, definitions, "files_imports", "reader", r#"{"type":"object"}"#,
+            required, writes, RUST_GUEST_EXPORT, None,
+            Some(&ArtifactPublish {
+                bytes: &image.bytes,
+                build_input_digest: &build,
+                artifact_digest: &digest,
+                target: HOST_TARGET,
+                toolchain: None,
+            }),
+            &[],
+        )
+    };
+    let reader = publish(&[FILES], &[])?;
+    let writer = publish(&[FILES], &[FILES])?;
+    let unrelated = publish(&[GOALS_SCOPE], &[])?;
+    let select = |revision, previous: &[Id]| {
+        select_workspace_tool_pinned(
+            &storage, selections, "files_imports", revision, &build, &digest, previous,
+        )
+    };
+    let trust = Arc::new(AtomicBool::new(true));
+    let trusted = Arc::clone(&trust);
+    let runtime = WorkspaceFacultyRuntime::with_dynamic_host_trusted(Arc::new(move || {
+        Ok(if trusted.load(Ordering::Acquire) {
+            BTreeSet::from([selections.handle()])
+        } else {
+            BTreeSet::new()
+        })
+    }));
+    let workspace_id = genid().id;
+    let snapshot = || storage.with_store(|store, _, _| Ok(store.snapshot()?));
+    let view = |snap: &faculties::storage::FacultySnapshot| {
+        let facts = stored_canonical_facts_view(snap, data)?;
+        files_view(&runtime, workspace_id, &storage, &facts, snap)
+    };
+    assert!(view(&snapshot()?)?.is_none());
+    let first = select(reader, &[])?;
+    let original = snapshot()?;
+    assert!(view(&original)?.is_none());
+    trust.store(false, Ordering::Release);
+    assert!(view(&original).unwrap_err().to_string().contains("not consented"));
+    trust.store(true, Ordering::Release);
+    let second = select(writer, &[first])?;
+    assert!(view(&snapshot()?).unwrap_err().to_string().contains("read-only"));
+    let third = select(unrelated, &[second])?;
+    assert!(view(&snapshot()?).unwrap_err().to_string().contains("Files reader"));
+    let fourth = select(reader, &[third])?;
+    assert!(view(&original).unwrap_err().to_string().contains("changed"));
+    assert!(view(&snapshot()?)?.is_none());
+    select_workspace_tool(&storage, selections, "files_imports", None, &[fourth])?;
+    assert!(view(&snapshot()?)?.is_none());
+    Ok(())
+}
