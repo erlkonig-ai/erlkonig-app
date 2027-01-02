@@ -133,7 +133,9 @@ impl ResidentSessions for Model {
                 assert!(native.catalog().hidden_native_names().any(|n| n == "goals_guest_list"));
             } else {
                 assert_eq!(tools.len(), 12, "eleven tools plus the guest-only alias");
-                assert!(tools.contains(&"goals_guest_list"));
+                let resumed = native.resumes().is_some();
+                assert_eq!(tools.contains(&"goals_guest_list"), !resumed);
+                assert_eq!(tools.contains(&"goals_after_rollover"), resumed);
             }
             assert_eq!(tools.iter().filter(|t| **t == "goals_add").count(), 1);
         }
@@ -299,6 +301,21 @@ impl Mind for Script {
                     _ => None,
                 })
                 .collect();
+            // The final guest write filled the old context. Observe its
+            // result from the replacement image, before issuing another call.
+            if self.model.0.goals {
+                let (name, result) = image.history.iter().rev().find_map(|item| match item {
+                    ContextItem::Input(drive::mind::ContextInput::CommandResult {
+                        command, result, decision_id: Some(_), ..
+                    }) => Some((command.name(), result)),
+                    _ => None,
+                }).expect("resumed guest result");
+                self.model.0.replies.lock().unwrap().push((
+                    name.to_owned(),
+                    result.is_error,
+                    result.content.text_projection().into_owned(),
+                ));
+            }
             let result_cmds = image
                 .history
                 .iter()
@@ -435,6 +452,7 @@ impl Mind for Script {
                 ),
                 4 => ("goals_add", serde_json::json!({"title":"after withdrawal"})),
                 5 => ("goals_add", serde_json::json!({"title":"guest reselected"})),
+                6 => ("goals_after_rollover", serde_json::json!({})),
                 _ => unreachable!(),
             }
         } else {
@@ -1506,7 +1524,11 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
         .unwrap()
         .clone();
     alias.name = "goals_guest_list".into();
-    manifest.tools.push(alias);
+    manifest.tools.push(alias.clone());
+    if !non_delegating {
+        alias.name = "goals_after_rollover".into();
+        manifest.tools.push(alias);
+    }
     let roles = |names: &[String]| -> Result<Vec<Id>> {
         names
             .iter()
@@ -1514,6 +1536,8 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
             .collect()
     };
     let mut add = None;
+    let mut old_alias = None;
+    let mut next_alias = None;
     for tool in manifest.tools {
         let optional = roles(&tool.optional_roles)?;
         let writes = roles(&tool.write_roles)?;
@@ -1541,6 +1565,10 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
             }),
             &[],
         )?;
+        if tool.name == "goals_after_rollover" {
+            next_alias = Some((revision, optional, writes));
+            continue;
+        }
         let pin = select_workspace_tool_pinned_with_roles(
             storage,
             selection,
@@ -1552,6 +1580,9 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
             &writes,
             &[],
         )?;
+        if tool.name == "goals_guest_list" {
+            old_alias = Some(pin);
+        }
         if tool.name == "goals_add" {
             add = Some((pin, revision, optional, writes));
         }
@@ -1588,8 +1619,31 @@ fn check_resident_goals(non_delegating: bool) -> Result<()> {
     select_workspace_tool_pinned_with_roles(
         storage, selection, "goals_add", revision, &inputs, &digest, &optional, &writes, &[withdrawn],
     )?;
-    let (_, error, text) = step(5);
+    // Change the guest-only tool while the first context is still open.
+    // The replacement must discover today's selection and retain yesterday's result.
+    if let Some((revision, optional, writes)) = next_alias {
+        select_workspace_tool(storage, selection, "goals_guest_list", None, &[old_alias.unwrap()])?;
+        select_workspace_tool_pinned_with_roles(
+            storage, selection, "goals_after_rollover", revision, &inputs, &digest,
+            &optional, &writes, &[],
+        )?;
+        model.0.exhaust_on_first_result.store(true, Ordering::Release);
+    }
+    let (name, error, text) = step(5);
+    assert_eq!(name, "goals_add");
     assert!(!error && text.contains("Added goal"), "{text}");
+    if !non_delegating {
+        let id = text.lines().find_map(|line| line.strip_prefix("Added goal ")).unwrap();
+        let (name, error, listing) = step(6);
+        assert_eq!(name, "goals_after_rollover");
+        assert!(!error, "{listing}");
+        assert_eq!(listing.matches("guest reselected").count(), 1, "{listing}");
+        assert!(listing.lines().any(|line| line.contains(id) && line.contains("guest reselected")), "{listing}");
+        let view = publisher.show(NAMES[0])?;
+        assert_eq!(view.runs.len(), 2);
+        assert!(view.runs[0].context_full);
+        assert_eq!(view.runs[1].previous_context, vec![view.runs[0].id]);
+    }
     runtime.finish()?;
     storage.close()
 }
