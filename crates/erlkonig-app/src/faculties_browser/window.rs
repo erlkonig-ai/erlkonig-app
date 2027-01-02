@@ -545,7 +545,8 @@ impl Host for WorkspaceHost {
 fn files_view_ui(ui: &mut egui::Ui, generation: u64, view: &FilesView) -> Option<HostAction> {
     let mut action = None;
     ui.push_id(("files_imports", generation, view.selection_id, view.revision_id), |ui| {
-        ui.heading("File imports");
+        ui.heading("Recent file imports");
+        ui.small("Up to 20 shown. Browse Files for the full import history.");
         if view.rows.is_empty() {
             ui.label("The selected view returned no imports.");
         }
