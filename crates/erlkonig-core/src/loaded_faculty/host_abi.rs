@@ -291,7 +291,7 @@ fn freeze_invocation(host: &ScopedWorkspaceHost) -> Result<FrozenHostInvocation>
     })
 }
 
-fn is_missing_blob(mut error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn is_missing_blob(mut error: &(dyn std::error::Error + 'static)) -> bool {
     loop {
         if error.is::<triblespace::core::repo::MissingBlob>() {
             return true;
@@ -312,7 +312,7 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<usize, String> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-fn read_id16(buf: &[u8], off: usize) -> Result<Id, String> {
+pub(super) fn read_id16(buf: &[u8], off: usize) -> Result<Id, String> {
     let bytes: [u8; 16] = buf
         .get(off..off + 16)
         .ok_or_else(|| format!("truncated id16 at {off}"))?
@@ -535,6 +535,166 @@ fn resolve_lww_from_facts(
         .collect())
 }
 
+/// Shared by ordinary tools and the read-only view after checking the role.
+pub(super) fn pattern_op(
+    op: u32,
+    req: &[u8],
+    facts: &FactArchive,
+    projected_blobs: &mut BTreeSet<[u8; 32]>,
+) -> Result<Vec<u8>, String> {
+    match op {
+        OP_LEAF_PATTERN_ESTIMATE => {
+            if req.len() != 16 + 1 + 3 * 33 {
+                return Err(format!("bad estimate len {}", req.len()));
+            }
+            let slot = req[16];
+            let e_opt = read_opt_val32(req, 17)?;
+            let a_opt = read_opt_val32(req, 50)?;
+            let v_opt = read_opt_val32(req, 83)?;
+            let (e_t, a_t, v_t) = match slot {
+                0 => (
+                    Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                    term_for_genid(a_opt, 1)?,
+                    term_for_r256(v_opt, 2),
+                ),
+                1 => (
+                    term_for_genid(e_opt, 1)?,
+                    Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                    term_for_r256(v_opt, 2),
+                ),
+                2 => (
+                    term_for_genid(e_opt, 1)?,
+                    term_for_genid(a_opt, 2)?,
+                    Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                ),
+                _ => return Err(format!("bad slot {slot}")),
+            };
+            let est = facts
+                .pattern(e_t, a_t, v_t)
+                .estimate(0, &Binding::default())
+                .unwrap_or(0) as u64;
+            Ok(est.to_le_bytes().to_vec())
+        }
+        OP_LEAF_PATTERN_PROPOSE => {
+            if req.len() < 16 + 1 + 4 {
+                return Err("truncated propose".into());
+            }
+            let slot = req[16];
+            let k = read_u32_le(req, 17)?;
+            let mut off = 21;
+            let mut resp = Vec::new();
+            let frontier = Frontier::default();
+            for _ in 0..k {
+                let e_opt = read_opt_val32(req, off)?;
+                let a_opt = read_opt_val32(req, off + 33)?;
+                let v_opt = read_opt_val32(req, off + 66)?;
+                off += 99;
+                let (e_t, a_t, v_t) = match slot {
+                    0 => (
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_genid(a_opt, 1)?,
+                        term_for_r256(v_opt, 2),
+                    ),
+                    1 => (
+                        term_for_genid(e_opt, 1)?,
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_r256(v_opt, 2),
+                    ),
+                    2 => (
+                        term_for_genid(e_opt, 1)?,
+                        term_for_genid(a_opt, 2)?,
+                        Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                    ),
+                    _ => return Err(format!("bad slot {slot}")),
+                };
+                let mut buf = ProposalBuffer::new();
+                facts
+                    .pattern(e_t, a_t, v_t)
+                    .propose(0, &frontier, &mut buf);
+                let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
+                resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                for raw in vals {
+                    if slot == 2 {
+                        projected_blobs.insert(raw);
+                    }
+                    resp.extend_from_slice(&raw);
+                }
+            }
+            Ok(resp)
+        }
+        OP_LEAF_PATTERN_CONFIRM => {
+            if req.len() < 16 + 1 + 4 {
+                return Err("truncated confirm".into());
+            }
+            let slot = req[16];
+            let n = read_u32_le(req, 17)?;
+            let mut off = 21;
+            let mut resp = Vec::with_capacity(n);
+            let frontier = Frontier::default();
+            for _ in 0..n {
+                let e_opt = read_opt_val32(req, off)?;
+                let a_opt = read_opt_val32(req, off + 33)?;
+                let v_opt = read_opt_val32(req, off + 66)?;
+                off += 99;
+                let (cand, e_t, a_t, v_t) = match slot {
+                    0 => (
+                        e_opt.ok_or("confirm slot 0 unbound")?,
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_genid(a_opt, 1)?,
+                        term_for_r256(v_opt, 2),
+                    ),
+                    1 => (
+                        a_opt.ok_or("confirm slot 1 unbound")?,
+                        term_for_genid(e_opt, 1)?,
+                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
+                        term_for_r256(v_opt, 2),
+                    ),
+                    2 => (
+                        v_opt.ok_or("confirm slot 2 unbound")?,
+                        term_for_genid(e_opt, 1)?,
+                        term_for_genid(a_opt, 2)?,
+                        Term::Var(Variable::<inlineencodings::R256>::new(0)),
+                    ),
+                    _ => return Err(format!("bad slot {slot}")),
+                };
+                let mut buf = ProposalBuffer::new();
+                buf.open(0);
+                buf.push(cand);
+                let mut cands = buf.region(0);
+                facts
+                    .pattern(e_t, a_t, v_t)
+                    .confirm(0, &frontier, &mut cands);
+                let live = buf.count_live(0) > 0;
+                if live && slot == 2 {
+                    projected_blobs.insert(cand);
+                }
+                resp.push(u8::from(live));
+            }
+            Ok(resp)
+        }
+        OP_LEAF_PATTERN_SATISFIED => {
+            if req.len() != 16 + 3 * 33 {
+                return Err(format!("bad satisfied len {}", req.len()));
+            }
+            let e_opt = read_opt_val32(req, 16)?;
+            let a_opt = read_opt_val32(req, 49)?;
+            let v_opt = read_opt_val32(req, 82)?;
+            let ok = facts
+                .pattern(
+                    term_for_genid(e_opt, 0)?,
+                    term_for_genid(a_opt, 1)?,
+                    term_for_r256(v_opt, 2),
+                )
+                .satisfied(&Binding::default());
+            if ok && let Some(v_raw) = v_opt {
+                projected_blobs.insert(v_raw);
+            }
+            Ok(vec![u8::from(ok)])
+        }
+        _ => Err("expected a pattern operation".into()),
+    }
+}
+
 /// Invoke one ABI v2 (`HostBytes`) guest tool against a frozen admitted view of
 /// the calling workspace. Zero JSON crosses into the guest.
 pub(super) fn invoke_host_bytes(
@@ -564,179 +724,13 @@ pub(super) fn invoke_host_bytes(
 
     let output_bytes = loaded
         .call_host(entry_symbol, &workspace_input, |op, req| match op {
-            OP_LEAF_PATTERN_ESTIMATE => {
-                if req.len() != 16 + 1 + 3 * 33 {
-                    return Err(format!("bad estimate len {}", req.len()));
-                }
+            OP_LEAF_PATTERN_ESTIMATE | OP_LEAF_PATTERN_PROPOSE
+            | OP_LEAF_PATTERN_CONFIRM | OP_LEAF_PATTERN_SATISFIED => {
                 let role = read_id16(req, 0)?;
-                let slot = req[16];
-                let e_opt = read_opt_val32(req, 17)?;
-                let a_opt = read_opt_val32(req, 50)?;
-                let v_opt = read_opt_val32(req, 83)?;
-                let view = frozen
-                    .roles
-                    .get(&role)
+                let view = frozen.roles.get(&role)
                     .ok_or_else(|| format!("role {role:x} not admitted"))?;
                 queried_roles.insert(role);
-                let (e_t, a_t, v_t) = match slot {
-                    0 => (
-                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                        term_for_genid(a_opt, 1)?,
-                        term_for_r256(v_opt, 2),
-                    ),
-                    1 => (
-                        term_for_genid(e_opt, 1)?,
-                        Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                        term_for_r256(v_opt, 2),
-                    ),
-                    2 => (
-                        term_for_genid(e_opt, 1)?,
-                        term_for_genid(a_opt, 2)?,
-                        Term::Var(Variable::<inlineencodings::R256>::new(0)),
-                    ),
-                    _ => return Err(format!("bad slot {slot}")),
-                };
-                let est = view
-                    .facts
-                    .pattern(e_t, a_t, v_t)
-                    .estimate(0, &Binding::default())
-                    .unwrap_or(0) as u64;
-                Ok(est.to_le_bytes().to_vec())
-            }
-            OP_LEAF_PATTERN_PROPOSE => {
-                if req.len() < 16 + 1 + 4 {
-                    return Err("truncated propose".into());
-                }
-                let role = read_id16(req, 0)?;
-                let slot = req[16];
-                let k = read_u32_le(req, 17)?;
-                let view = frozen
-                    .roles
-                    .get(&role)
-                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
-                queried_roles.insert(role);
-                let mut off = 21;
-                let mut resp = Vec::new();
-                let frontier = Frontier::default();
-                for _ in 0..k {
-                    let e_opt = read_opt_val32(req, off)?;
-                    let a_opt = read_opt_val32(req, off + 33)?;
-                    let v_opt = read_opt_val32(req, off + 66)?;
-                    off += 99;
-                    let (e_t, a_t, v_t) = match slot {
-                        0 => (
-                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                            term_for_genid(a_opt, 1)?,
-                            term_for_r256(v_opt, 2),
-                        ),
-                        1 => (
-                            term_for_genid(e_opt, 1)?,
-                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                            term_for_r256(v_opt, 2),
-                        ),
-                        2 => (
-                            term_for_genid(e_opt, 1)?,
-                            term_for_genid(a_opt, 2)?,
-                            Term::Var(Variable::<inlineencodings::R256>::new(0)),
-                        ),
-                        _ => return Err(format!("bad slot {slot}")),
-                    };
-                    let mut buf = ProposalBuffer::new();
-                    view.facts
-                        .pattern(e_t, a_t, v_t)
-                        .propose(0, &frontier, &mut buf);
-                    let vals: Vec<[u8; 32]> = buf.live_values(0).copied().collect();
-                    resp.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-                    for raw in vals {
-                        if slot == 2 {
-                            projected_blobs.insert(raw);
-                        }
-                        resp.extend_from_slice(&raw);
-                    }
-                }
-                Ok(resp)
-            }
-            OP_LEAF_PATTERN_CONFIRM => {
-                if req.len() < 16 + 1 + 4 {
-                    return Err("truncated confirm".into());
-                }
-                let role = read_id16(req, 0)?;
-                let slot = req[16];
-                let n = read_u32_le(req, 17)?;
-                let view = frozen
-                    .roles
-                    .get(&role)
-                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
-                queried_roles.insert(role);
-                let mut off = 21;
-                let mut resp = Vec::with_capacity(n);
-                let frontier = Frontier::default();
-                for _ in 0..n {
-                    let e_opt = read_opt_val32(req, off)?;
-                    let a_opt = read_opt_val32(req, off + 33)?;
-                    let v_opt = read_opt_val32(req, off + 66)?;
-                    off += 99;
-                    let (cand, e_t, a_t, v_t) = match slot {
-                        0 => (
-                            e_opt.ok_or("confirm slot 0 unbound")?,
-                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                            term_for_genid(a_opt, 1)?,
-                            term_for_r256(v_opt, 2),
-                        ),
-                        1 => (
-                            a_opt.ok_or("confirm slot 1 unbound")?,
-                            term_for_genid(e_opt, 1)?,
-                            Term::Var(Variable::<inlineencodings::GenId>::new(0)),
-                            term_for_r256(v_opt, 2),
-                        ),
-                        2 => (
-                            v_opt.ok_or("confirm slot 2 unbound")?,
-                            term_for_genid(e_opt, 1)?,
-                            term_for_genid(a_opt, 2)?,
-                            Term::Var(Variable::<inlineencodings::R256>::new(0)),
-                        ),
-                        _ => return Err(format!("bad slot {slot}")),
-                    };
-                    let mut buf = ProposalBuffer::new();
-                    buf.open(0);
-                    buf.push(cand);
-                    let mut cands = buf.region(0);
-                    view.facts
-                        .pattern(e_t, a_t, v_t)
-                        .confirm(0, &frontier, &mut cands);
-                    let live = buf.count_live(0) > 0;
-                    if live && slot == 2 {
-                        projected_blobs.insert(cand);
-                    }
-                    resp.push(u8::from(live));
-                }
-                Ok(resp)
-            }
-            OP_LEAF_PATTERN_SATISFIED => {
-                if req.len() != 16 + 3 * 33 {
-                    return Err(format!("bad satisfied len {}", req.len()));
-                }
-                let role = read_id16(req, 0)?;
-                let e_opt = read_opt_val32(req, 16)?;
-                let a_opt = read_opt_val32(req, 49)?;
-                let v_opt = read_opt_val32(req, 82)?;
-                let view = frozen
-                    .roles
-                    .get(&role)
-                    .ok_or_else(|| format!("role {role:x} not admitted"))?;
-                queried_roles.insert(role);
-                let ok = view
-                    .facts
-                    .pattern(
-                        term_for_genid(e_opt, 0)?,
-                        term_for_genid(a_opt, 1)?,
-                        term_for_r256(v_opt, 2),
-                    )
-                    .satisfied(&Binding::default());
-                if ok && let Some(v_raw) = v_opt {
-                    projected_blobs.insert(v_raw);
-                }
-                Ok(vec![u8::from(ok)])
+                pattern_op(op, req, &view.facts, &mut projected_blobs)
             }
             OP_LEAF_LWW_ESTIMATE => {
                 if req.len() != 48 {

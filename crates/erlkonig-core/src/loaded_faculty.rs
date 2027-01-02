@@ -178,6 +178,8 @@ pub type BlobDigest = [u8; 32];
 /// [`FACULTY_SELECTION_SCOPE_ID`] collection (`b246c8b1`, notes `a91c24fe` + `0ee5a3c7`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostSelectionPin {
+    /// Exact register head. Rolling back to a revision creates a new head.
+    pub selection_id: Id,
     pub selection_collection: CollectionHandle,
     pub build_input_digest: Option<String>,
     pub artifact_digest: Option<String>,
@@ -534,6 +536,10 @@ impl ScopedWorkspaceHost {
 /// to a replacement revision without restarting the host or conversation.
 pub trait LoadedToolHandler: Send + Sync {
     fn revision_id(&self) -> Id;
+    /// Optional companion, available only on the already selected handler.
+    fn files_rows(&self, _request: FilesViewRequest<'_>) -> Result<Option<Vec<FilesViewRow>>> {
+        Ok(None)
+    }
     fn invoke(&self, host: &ScopedWorkspaceHost, arguments: Bytes, out: &mut Out<'_>)
     -> Result<()>;
 }
@@ -1773,109 +1779,7 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
             } else {
                 stored_canonical_facts_view(&snapshot, sel_col)?
             };
-            let sel_order = ObservationOrder::new(&sel_facts, metadata::supersedes.id());
-            let mut heads_by_name: BTreeMap<String, Vec<Id>> = BTreeMap::new();
-            for (sel_id, name_h) in find!(
-                (sel_id: Id, name_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
-                and!(
-                    pattern!(&sel_facts, [{ ?sel_id @
-                        metadata::tag: TOOL_SELECTION_TAG,
-                        schema::tool_name: ?name_h
-                    }]),
-                    maximal(sel_id, &sel_order),
-                )
-            ) {
-                let name = read_text(&snapshot, name_h)?;
-                heads_by_name.entry(name).or_default().push(sel_id);
-            }
-            let mut active = BTreeMap::new();
-            for (name, heads) in heads_by_name {
-                if heads.len() != 1 {
-                    bail!(
-                        "conflicting workspace faculty selections for tool {name:?} ({} maximal heads)",
-                        heads.len()
-                    );
-                }
-                let sel_id = heads[0];
-                let enabled = find!(
-                    flag: bool,
-                    pattern!(&sel_facts, [{ sel_id @ schema::enabled: ?flag }])
-                )
-                .next()
-                .unwrap_or(false);
-                if !enabled {
-                    continue;
-                }
-                let rev_id = find!(
-                    rev: Id,
-                    pattern!(&sel_facts, [{ sel_id @ schema::selects_revision: ?rev }])
-                )
-                .next()
-                .with_context(|| {
-                    format!("enabled selection {sel_id:X} for {name:?} names no revision")
-                })?;
-                let sel_collection_handle =
-                    selection_handle.expect("selection_col implies selection_handle");
-                let pinned_build_inputs = unique_text_field(
-                    &snapshot,
-                    find!(
-                        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-                        pattern!(&sel_facts, [{ sel_id @ schema::build_input_digest: ?h }])
-                    ),
-                    sel_id,
-                    "selection.build_input_digest",
-                )?;
-                let pinned_artifact = unique_text_field(
-                    &snapshot,
-                    find!(
-                        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-                        pattern!(&sel_facts, [{ sel_id @ schema::artifact_digest: ?h }])
-                    ),
-                    sel_id,
-                    "selection.artifact_digest",
-                )?;
-                let pinned_source = unique_text_field(
-                    &snapshot,
-                    find!(
-                        h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
-                        pattern!(&sel_facts, [{ sel_id @ schema::source_digest: ?h }])
-                    ),
-                    sel_id,
-                    "selection.source_digest",
-                )?;
-                let allowed_optional_roles: BTreeSet<Id> = find!(
-                    role: Id,
-                    pattern!(&sel_facts, [{ sel_id @ schema::optional_role: ?role }])
-                )
-                .collect();
-                let allowed_write_roles: BTreeSet<Id> = find!(
-                    role: Id,
-                    pattern!(&sel_facts, [{ sel_id @ schema::write_role: ?role }])
-                )
-                .collect();
-                let pin = HostSelectionPin {
-                    selection_collection: sel_collection_handle,
-                    build_input_digest: pinned_build_inputs,
-                    artifact_digest: pinned_artifact,
-                    source_digest: pinned_source,
-                    allowed_optional_roles,
-                    allowed_write_roles,
-                };
-                let rev = parse_revision(&snapshot, &def_facts, faculty_handle, rev_id, Some(pin))?
-                    .with_context(|| {
-                        format!(
-                            "selected revision {rev_id:X} for {name:?} not found in faculty collection"
-                        )
-                    })?;
-                if rev.tool_name != name {
-                    bail!(
-                        "selection for {name:?} points to revision {rev_id:X} named {:?}",
-                        rev.tool_name
-                    );
-                }
-                active.insert(name, rev);
-            }
-            return Ok(active);
+            return resolve_selections(&snapshot, faculty_handle, def_facts, sel_col.handle(), sel_facts);
         }
 
         // No separate selection collection: maximal enabled revisions in the
@@ -1913,6 +1817,120 @@ pub fn active_workspace_tools(storage: &Storage) -> Result<BTreeMap<String, Facu
         Ok(active)
     })
 }
+
+fn resolve_selections(
+    snapshot: &impl BlobStoreGet,
+    faculty_handle: CollectionHandle,
+    def_facts: FactArchive,
+    sel_collection_handle: CollectionHandle,
+    sel_facts: FactArchive,
+) -> Result<BTreeMap<String, FacultyToolRevision>> {
+    let sel_order = ObservationOrder::new(&sel_facts, metadata::supersedes.id());
+    let mut heads_by_name: BTreeMap<String, Vec<Id>> = BTreeMap::new();
+    for (sel_id, name_h) in find!(
+        (sel_id: Id, name_h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>),
+        and!(
+            pattern!(&sel_facts, [{ ?sel_id @
+                metadata::tag: TOOL_SELECTION_TAG,
+                schema::tool_name: ?name_h
+            }]),
+            maximal(sel_id, &sel_order),
+        )
+    ) {
+        let name = read_text(snapshot, name_h)?;
+        heads_by_name.entry(name).or_default().push(sel_id);
+    }
+    let mut active = BTreeMap::new();
+    for (name, heads) in heads_by_name {
+        if heads.len() != 1 {
+            bail!(
+                "conflicting workspace faculty selections for tool {name:?} ({} maximal heads)",
+                heads.len()
+            );
+        }
+        let sel_id = heads[0];
+        let enabled = find!(
+            flag: bool,
+            pattern!(&sel_facts, [{ sel_id @ schema::enabled: ?flag }])
+        )
+        .next()
+        .unwrap_or(false);
+        if !enabled {
+            continue;
+        }
+        let rev_id = find!(
+            rev: Id,
+            pattern!(&sel_facts, [{ sel_id @ schema::selects_revision: ?rev }])
+        )
+        .next()
+        .with_context(|| {
+            format!("enabled selection {sel_id:X} for {name:?} names no revision")
+        })?;
+        let pinned_build_inputs = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&sel_facts, [{ sel_id @ schema::build_input_digest: ?h }])
+            ),
+            sel_id,
+            "selection.build_input_digest",
+        )?;
+        let pinned_artifact = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&sel_facts, [{ sel_id @ schema::artifact_digest: ?h }])
+            ),
+            sel_id,
+            "selection.artifact_digest",
+        )?;
+        let pinned_source = unique_text_field(
+            snapshot,
+            find!(
+                h: Inline<inlineencodings::Handle<blobencodings::UTF8String>>,
+                pattern!(&sel_facts, [{ sel_id @ schema::source_digest: ?h }])
+            ),
+            sel_id,
+            "selection.source_digest",
+        )?;
+        let allowed_optional_roles: BTreeSet<Id> = find!(
+            role: Id,
+            pattern!(&sel_facts, [{ sel_id @ schema::optional_role: ?role }])
+        )
+        .collect();
+        let allowed_write_roles: BTreeSet<Id> = find!(
+            role: Id,
+            pattern!(&sel_facts, [{ sel_id @ schema::write_role: ?role }])
+        )
+        .collect();
+        let pin = HostSelectionPin {
+            selection_id: sel_id,
+            selection_collection: sel_collection_handle,
+            build_input_digest: pinned_build_inputs,
+            artifact_digest: pinned_artifact,
+            source_digest: pinned_source,
+            allowed_optional_roles,
+            allowed_write_roles,
+        };
+        let rev = parse_revision(snapshot, &def_facts, faculty_handle, rev_id, Some(pin))?
+            .with_context(|| {
+                format!(
+                    "selected revision {rev_id:X} for {name:?} not found in faculty collection"
+                )
+            })?;
+        if rev.tool_name != name {
+            bail!(
+                "selection for {name:?} points to revision {rev_id:X} named {:?}",
+                rev.tool_name
+            );
+        }
+        active.insert(name, rev);
+    }
+    Ok(active)
+}
+
+mod files_view;
+pub use files_view::{FilesView, FilesViewRequest, FilesViewRow, files_view};
 
 /// Build a strictly workspace-scoped host view for executing `revision` inside
 /// `workspace_id`, verifying upfront that every declared `required_role` is
@@ -2410,6 +2428,18 @@ impl FacultyToolHandler {
 impl LoadedToolHandler for FacultyToolHandler {
     fn revision_id(&self) -> Id {
         self.revision_id
+    }
+
+    fn files_rows(&self, request: FilesViewRequest<'_>) -> Result<Option<Vec<FilesViewRow>>> {
+        if self.loaded.export_kind(&self.entry_symbol) != Some(FacultyExportKind::HostBytes) {
+            bail!("Files reader must use HostBytes");
+        }
+        let symbol = format!("{}_view", self.entry_symbol);
+        match self.loaded.export_kind(&symbol) {
+            None => Ok(None),
+            Some(FacultyExportKind::HostBytes) => request.invoke(&self.loaded, &symbol).map(Some),
+            Some(_) => bail!("Files companion must use HostBytes"),
+        }
     }
 
     fn invoke(
