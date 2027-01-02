@@ -1,6 +1,7 @@
 //! Evaluate the configured Avalanche view on the owner's existing clock.
 //! This does not probe a provider or start a model. Only a change of band
-//! causes a message. The rule owns the thresholds, the job owns the audience.
+//! causes a message, or newly available committed work during underuse.
+//! The rule owns the thresholds, the job owns the audience.
 use anyhow::{Context, Result, ensure};
 use faculties::{
     message::{Message, SendOptions},
@@ -13,7 +14,7 @@ use faculties::{
     storage::{Storage, stored_canonical_facts_complete},
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use triblespace::{core::repo::SnapshotSource, prelude::*};
 
 #[derive(Deserialize)]
@@ -40,7 +41,7 @@ pub(super) fn validate(revision: &str, from: &str, to: &str) -> Result<()> {
 pub(super) struct Watch {
     // At most one active excursion per allowance. An unavailable observation
     // must not clear a prior alert and cause it to be repeated on recovery.
-    active: BTreeMap<GroupKey, (i128, Id)>,
+    active: BTreeMap<GroupKey, (i128, Id, BTreeSet<Id>)>,
     workspace: Option<Id>,
 }
 
@@ -58,22 +59,29 @@ impl Watch {
             .selected_workspace()
             .context("missing quota workspace")?
             .id;
-        let (snapshot, rules_root, quota_root) = storage.with_authored(|writer, runtime| {
-            let node = writer.key().id();
-            let rules = storage.open_collection_read_as(
-                writer.store(),
-                faculties::schemas::rules::DEFAULT_SCOPE_ID,
-                &node,
-                runtime,
-            )?;
-            let quotas = storage.open_collection_read_as(
-                writer.store(),
-                faculties::schemas::quota::DEFAULT_SCOPE_ID,
-                &node,
-                runtime,
-            )?;
-            Ok((writer.store().snapshot()?, rules, quotas))
-        })?;
+        let (snapshot, rules_root, quota_root, goals_root) =
+            storage.with_authored(|writer, runtime| {
+                let node = writer.key().id();
+                let rules = storage.open_collection_read_as(
+                    writer.store(),
+                    faculties::schemas::rules::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                let quotas = storage.open_collection_read_as(
+                    writer.store(),
+                    faculties::schemas::quota::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                )?;
+                let goals = storage.open_collection_read_as(
+                    writer.store(),
+                    faculties::schemas::compass::DEFAULT_SCOPE_ID,
+                    &node,
+                    runtime,
+                );
+                Ok((writer.store().snapshot()?, rules, quotas, goals))
+            })?;
         // Never hold the owner lock through a graph traversal or a send.
         let rules = stored_canonical_facts_complete(&snapshot, rules_root)?;
         let quotas = if rules_root.handle() == quota_root.handle() {
@@ -85,23 +93,44 @@ impl Watch {
             self.workspace = Some(workspace);
             self.active.clear();
         }
-        self.observe(&rules, &quotas, revision, now, |text| {
-            Message::with_storage(storage.clone()).send(&SendOptions { from, to, text })?;
-            Ok(())
-        })
+        self.observe(
+            &rules,
+            &quotas,
+            || {
+                let goals_root = goals_root?;
+                let goals = if goals_root.handle() == rules_root.handle() {
+                    rules.clone()
+                } else if goals_root.handle() == quota_root.handle() {
+                    quotas.clone()
+                } else {
+                    stored_canonical_facts_complete(&snapshot, goals_root)?
+                };
+                Ok(unblocked_commitments(&goals))
+            },
+            revision,
+            now,
+            |text| {
+                Message::with_storage(storage.clone()).send(&SendOptions { from, to, text })?;
+                Ok(())
+            },
+        )
     }
 
     fn observe(
         &mut self,
         rules: &impl TriblePattern,
         facts: &impl TriblePattern,
+        load_work: impl FnOnce() -> Result<BTreeSet<Id>>,
         revision: Id,
         now: i64,
         send: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
         let at = quota::unix_to_tai_ns(now);
         let mut next = self.active.clone();
-        next.retain(|_, (reset, _)| *reset > at);
+        next.retain(|_, (reset, _, _)| *reset > at);
+        let mut load_work = Some(load_work);
+        let mut work = None;
+        let empty_work = BTreeSet::new();
         let mut eligible = BTreeMap::new();
         for (key, row) in quota::latest_per_group(quota::observation_rows(facts)) {
             if key.window != quota::WEEK_SECS as i128 * 1_000_000_000
@@ -165,7 +194,26 @@ impl Watch {
                     ) else {
                         continue;
                     };
-                    if next.insert(key, (reset, direction)) == Some((reset, direction)) {
+                    let current_work = if direction == PACE_UNDER {
+                        match work.get_or_insert_with(|| load_work.take().unwrap()()) {
+                            Ok(work) => &*work,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        &empty_work
+                    };
+                    let previous = next.get(&key);
+                    let same_band =
+                        previous.is_some_and(|(r, d, _)| *r == reset && *d == direction);
+                    let new_work: Vec<Id> = current_work
+                        .iter()
+                        .copied()
+                        .filter(|goal| !same_band || !previous.unwrap().2.contains(goal))
+                        .collect();
+                    next.insert(key, (reset, direction, current_work.clone()));
+                    if (direction == PACE_UNDER && new_work.is_empty())
+                        || (direction == PACE_OVER && same_band)
+                    {
                         continue;
                     }
                     // Never put raw account identifiers or incoming labels in news.
@@ -175,18 +223,41 @@ impl Watch {
                         .map(|h| format!("/{}", hex::encode(&h.raw[..4])))
                         .unwrap_or_default();
                     lines.push(format!("{provider} {}{bucket} {band}: {used:.1}% used, {elapsed:.1}% elapsed (reading {:x})", hex::encode(&key.account.raw[..4]), answer.target));
+                    if direction == PACE_UNDER {
+                        lines.push(format!("Review unblocked commitments: {}. Criterion: one committed status head (legacy doing included), no standing blocker note. Check current work and priorities before choosing; this is not an assignment.", new_work.iter().map(|goal| format!("{goal:x}")).collect::<Vec<_>>().join(", ")));
+                    }
                 }
             }
             if !lines.is_empty() {
                 send(&format!(
-                    "Weekly quota advisory. Prioritize useful work on underused allowances. No automatic throttle.\n{}",
+                    "Weekly quota advisory. Quota pace does not establish provider access or subscription validity. No automatic dispatch or throttle.\n{}",
                     lines.join("\n")
                 ))?;
             }
         }
         self.active = next;
+        if let Some(Err(error)) = work {
+            return Err(error);
+        }
         Ok(())
     }
+}
+
+/// Query the existing Goals lane and blocker semantics. Conflicting heads,
+/// missing status, and curious work are deliberately not called ready.
+fn unblocked_commitments(facts: &impl TriblePattern) -> BTreeSet<Id> {
+    use faculties::{goals::read, schemas::compass};
+    let blocked = read::blocked_goals(facts);
+    let heads = compass::all_status_heads(facts);
+    read::goal_ids(facts)
+        .into_iter()
+        .filter(|goal| {
+            !blocked.contains(goal)
+                && heads.get(goal).is_some_and(|heads| {
+                    heads.len() == 1 && read::in_lane(&[heads[0].1], "committed")
+                })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -196,6 +267,245 @@ mod tests {
         quota::Observation, rules::view::compile_view_revision, schemas::quota::PROVIDER_CODEX,
     };
     const NOW: i64 = 1_798_000_000;
+    fn goal(facts: &mut TribleSet, name: &str, lane: &str) -> Id {
+        let at = quota::unix_point(NOW).unwrap();
+        let (mut fragment, id) = faculties::goals::goal_fragment(name, vec![], None, at).unwrap();
+        fragment += faculties::goals::status_fragment(id, lane, &[], None, at).unwrap();
+        *facts += fragment.into_facts();
+        id
+    }
+
+    fn note(facts: &mut TribleSet, goal: Id, blocked: bool, supersedes: Vec<Id>, time: i64) -> Id {
+        let (fragment, id) = faculties::goals::note_fragment(
+            goal,
+            "synthetic note",
+            if blocked {
+                vec!["blocked".into()]
+            } else {
+                vec![]
+            },
+            vec![],
+            supersedes,
+            None,
+            quota::unix_point(time).unwrap(),
+        )
+        .unwrap();
+        *facts += fragment.into_facts();
+        id
+    }
+
+    #[test]
+    fn ahead_and_on_pace_do_not_need_goals_and_partial_under_preserves_ahead() -> Result<()> {
+        let view = compile_view_revision("weekly", include_str!("weekly-pace.rules"), None)?;
+        let mut watch = Watch::default();
+        let mut facts = TribleSet::new();
+        let mut messages = Vec::new();
+        record(&mut facts, "on-pace", 50.0, NOW, 604_800);
+        watch.observe(
+            view.fragment.facts(),
+            &facts,
+            || panic!("on-pace read Goals"),
+            view.view_revision,
+            NOW,
+            |_| panic!("on-pace sent"),
+        )?;
+        record(&mut facts, "ahead", 90.0, NOW, 604_800);
+        watch.observe(
+            view.fragment.facts(),
+            &facts,
+            || panic!("ahead read Goals"),
+            view.view_revision,
+            NOW,
+            |text| {
+                messages.push(text.to_string());
+                Ok(())
+            },
+        )?;
+        assert_eq!(messages.len(), 1);
+        // A second ahead crossing still delivers when an under allowance cannot
+        // read Goals. The under allowance is not remembered as already nudged.
+        record(&mut facts, "ahead-two", 90.0, NOW, 604_800);
+        record(&mut facts, "under", 1.0, NOW, 604_800);
+        for at in [NOW, NOW + 1] {
+            assert!(
+                watch
+                    .observe(
+                        view.fragment.facts(),
+                        &facts,
+                        || anyhow::bail!("Goals unavailable"),
+                        view.view_revision,
+                        at,
+                        |text| {
+                            messages.push(text.to_string());
+                            Ok(())
+                        }
+                    )
+                    .is_err()
+            );
+        }
+        assert_eq!(messages.len(), 2);
+        assert!(messages[1].contains("ahead") && !messages[1].contains("behind"));
+        let mut work = TribleSet::new();
+        goal(&mut work, "commitment after recovery", "committed");
+        for at in [NOW + 2, NOW + 3] {
+            watch.observe(
+                view.fragment.facts(),
+                &facts,
+                || Ok(unblocked_commitments(&work)),
+                view.view_revision,
+                at,
+                |text| {
+                    messages.push(text.to_string());
+                    Ok(())
+                },
+            )?;
+        }
+        assert_eq!(messages.len(), 3);
+        assert!(messages[2].contains("behind") && !messages[2].contains("ahead"));
+        Ok(())
+    }
+
+    #[test]
+    fn work_becoming_available_rearms_unchanged_underuse() -> Result<()> {
+        let view = compile_view_revision("weekly", include_str!("weekly-pace.rules"), None)?;
+        let mut watch = Watch::default();
+        let mut facts = TribleSet::new();
+        let mut work = TribleSet::new();
+        let mut messages = Vec::new();
+        record(&mut facts, "account-a", 1.0, NOW, 604_800);
+        let mut check = |work: &TribleSet, now| {
+            watch
+                .observe(
+                    view.fragment.facts(),
+                    &facts,
+                    || Ok(unblocked_commitments(work)),
+                    view.view_revision,
+                    now,
+                    |text| {
+                        messages.push(text.to_string());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            messages.len()
+        };
+        assert_eq!(check(&work, NOW), 0, "allowance without work is quiet");
+        goal(&mut work, "idea", "curious");
+        assert_eq!(check(&work, NOW + 1), 0);
+        let ready = goal(&mut work, "commitment", "committed");
+        assert_eq!(check(&work, NOW + 2), 1, "same quota, newly eligible work");
+        assert_eq!(check(&work, NOW + 3), 1);
+        note(&mut work, ready, false, vec![], NOW + 4);
+        assert_eq!(check(&work, NOW + 4), 1, "progress notes do not nag");
+        let blocker = note(&mut work, ready, true, vec![], NOW + 5);
+        assert_eq!(check(&work, NOW + 5), 1);
+        note(&mut work, ready, false, vec![blocker], NOW + 6);
+        assert_eq!(check(&work, NOW + 6), 2);
+        assert_eq!(check(&work, NOW + 7), 2);
+        goal(&mut work, "another commitment", "committed");
+        assert_eq!(check(&work, NOW + 8), 3);
+        assert!(messages[0].contains(&format!("{ready:x}")));
+        assert!(messages[0].contains("does not establish provider access"));
+        Ok(())
+    }
+
+    #[test]
+    fn work_before_allowance_waits_for_fresh_reading_and_new_reset() -> Result<()> {
+        let view = compile_view_revision("weekly", include_str!("weekly-pace.rules"), None)?;
+        let mut watch = Watch::default();
+        let mut facts = TribleSet::new();
+        let mut work = TribleSet::new();
+        goal(&mut work, "ready first", "committed");
+        let mut count = 0;
+        let mut check = |facts: &TribleSet, now| {
+            watch
+                .observe(
+                    view.fragment.facts(),
+                    facts,
+                    || Ok(unblocked_commitments(&work)),
+                    view.view_revision,
+                    now,
+                    |_| {
+                        count += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            count
+        };
+        assert_eq!(check(&facts, NOW), 0);
+        record(
+            &mut facts,
+            "account-a",
+            1.0,
+            NOW - quota::STALE_AFTER_SECONDS - 1,
+            604_800,
+        );
+        assert_eq!(check(&facts, NOW), 0);
+        record(&mut facts, "account-a", 1.0, NOW, 604_800);
+        assert_eq!(check(&facts, NOW), 1);
+        assert_eq!(check(&facts, NOW + 1), 1);
+        assert_eq!(
+            check(&facts, NOW + 302_400),
+            1,
+            "expired reset cannot nudge"
+        );
+        let (fragment, _) = quota::observation_fragment(&Observation {
+            provider: PROVIDER_CODEX,
+            account: "account-a".into(),
+            host: "one".into(),
+            window_secs: 604800,
+            observed_at: NOW + 302_401,
+            used_percent: 1.0,
+            resets_at: NOW + 604_800,
+            bucket: None,
+        })?;
+        facts += fragment.into_facts();
+        assert_eq!(check(&facts, NOW + 302_401), 2);
+        assert_eq!(check(&facts, NOW + 302_402), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn work_criterion_excludes_forks_blockers_and_missing_status() -> Result<()> {
+        let mut facts = TribleSet::new();
+        for lane in ["curious", "achieved", "maintenance", "abandoned"] {
+            goal(&mut facts, lane, lane);
+        }
+        let ready = goal(&mut facts, "ready", "committed");
+        let blocked = goal(&mut facts, "blocked", "committed");
+        note(&mut facts, blocked, true, vec![], NOW);
+        let fork = goal(&mut facts, "fork", "committed");
+        facts += faculties::goals::status_fragment(
+            fork,
+            "achieved",
+            &[],
+            None,
+            quota::unix_point(NOW + 1)?,
+        )?
+        .into_facts();
+        let (fragment, _) = faculties::goals::goal_fragment(
+            "missing status",
+            vec![],
+            None,
+            quota::unix_point(NOW)?,
+        )?;
+        facts += fragment.into_facts();
+        let (mut fragment, legacy) =
+            faculties::goals::goal_fragment("legacy", vec![], None, quota::unix_point(NOW)?)?;
+        fragment += faculties::goals::legacy_status_fragment(
+            legacy,
+            "doing",
+            None,
+            quota::unix_point(NOW)?,
+        )?;
+        facts += fragment.into_facts();
+        assert_eq!(
+            unblocked_commitments(&facts),
+            BTreeSet::from([ready, legacy])
+        );
+        Ok(())
+    }
     fn record(facts: &mut TribleSet, account: &str, used: f64, timestamp: i64, window: u64) {
         let (f, _) = quota::observation_fragment(&Observation {
             provider: PROVIDER_CODEX,
@@ -217,10 +527,13 @@ mod tests {
         let mut watch = Watch::default();
         let mut calls = Vec::new();
         let mut facts = TribleSet::new();
+        let mut work = TribleSet::new();
+        goal(&mut work, "existing work", "committed");
         let mut check = |facts: &TribleSet, at, fail: bool| {
             watch.observe(
                 view.fragment.facts(),
                 facts,
+                || Ok(unblocked_commitments(&work)),
                 view.view_revision,
                 at,
                 |text| {
@@ -248,7 +561,7 @@ mod tests {
         check(&facts, NOW + 210, false)?;
         check(&facts, NOW + 302_400, false)?;
         assert_eq!(calls.len(), 3, "{calls:?}");
-        assert_eq!(calls[0].lines().count(), 2);
+        assert_eq!(calls[0].lines().count(), 3);
         assert!(calls[1].contains("behind") && !calls[1].contains("ahead"));
         assert!(calls[2].contains("behind") && calls[2].contains("ahead"));
         assert!(!calls[2].contains("account-a"));
@@ -307,6 +620,7 @@ mod tests {
             assert!(ws.routes.values().all(|h| *h == root));
         }
         let id = node.writer.id();
+        let goals_root = ws.routes[&faculties::schemas::compass::DEFAULT_SCOPE_ID];
         node.close()?;
         let storage = Storage::new(path, Some(key)).with_workspace(ws, id);
         let relations = Relations::with_storage(storage.clone());
@@ -344,6 +658,13 @@ mod tests {
             resets_at: NOW + 302400,
             bucket: None,
         })?;
+        faculties::goals::Goals::with_storage(storage.clone()).add(
+            "existing commitment",
+            faculties::goals::AddOptions {
+                status: "committed",
+                ..Default::default()
+            },
+        )?;
         let mut watch = Watch::default();
         for at in [NOW, NOW + 60] {
             watch.tick(&storage, &revision, "observer", "recipient", at)?;
@@ -352,6 +673,108 @@ mod tests {
         assert_eq!(list.entries.len(), 1);
         assert!(list.entries[0].incoming);
         assert_eq!(list.entries[0].from_label, "observer");
+
+        // A newly committed goal has a blocker whose signed foundation arrives
+        // before its bytes. The real caller must neither call it ready nor consume
+        // its later eligibility. Exercise both separate and unified role roots.
+        let goals = faculties::goals::Goals::with_storage(storage.clone());
+        let second = goals
+            .add(
+                "second commitment",
+                faculties::goals::AddOptions {
+                    status: "committed",
+                    ..Default::default()
+                },
+            )?
+            .goal;
+        let (blocker, blocker_id) = faculties::goals::note_fragment(
+            second,
+            "blocked remotely",
+            vec!["blocked".into()],
+            vec![],
+            vec![],
+            None,
+            quota::unix_point(NOW + 61)?,
+        )?;
+        use triblespace::core::{
+            collection::{CollectionRecord, CollectionStore, CollectionStoreExt},
+            repo::{BlobStoreGet, BlobStoreList, BlobStorePut, memoryrepo::MemoryRepo},
+        };
+        let mut remote = storage.with_store(|store, signer, _| {
+            let collection =
+                Collection::<blobencodings::SimpleArchive>::open(&store.snapshot()?, goals_root)?;
+            let mut remote = MemoryRepo::default();
+            let commit = remote.commit(collection, signer, blocker)?;
+            store.insert(CollectionRecord::Commit(commit))?;
+            Ok(remote)
+        })?;
+        let before = watch.active.clone();
+        for at in [NOW + 61, NOW + 62] {
+            assert!(
+                watch
+                    .tick(&storage, &revision, "observer", "recipient", at)
+                    .is_err()
+            );
+            assert_eq!(
+                watch.active, before,
+                "partial reads cannot consume or rearm a nudge"
+            );
+        }
+        storage.with_store(|store, _, _| {
+            let snap = remote.snapshot()?;
+            for blob in snap.blobs() {
+                let handle = blob?.handle;
+                store.put::<blobencodings::UnknownBlob, _>(
+                    snap.get::<triblespace::core::blob::Bytes, _>(handle)?,
+                )?;
+            }
+            Ok(())
+        })?;
+        // Bytes arriving is not index maintenance. The read stays incomplete
+        // until the ordinary writer maintains the stored canonical view.
+        assert!(
+            watch
+                .tick(&storage, &revision, "observer", "recipient", NOW + 63)
+                .is_err()
+        );
+        assert_eq!(watch.active, before);
+        storage.with_authored(|writer, runtime| {
+            let node = writer.key().id();
+            let collection = storage.open_collection_read_as(
+                writer.store(),
+                faculties::schemas::compass::DEFAULT_SCOPE_ID,
+                &node,
+                runtime,
+            )?;
+            writer.ensure_downstream(collection)?;
+            Ok(())
+        })?;
+        watch.tick(&storage, &revision, "observer", "recipient", NOW + 63)?;
+        assert_eq!(
+            Message::with_storage(storage.clone())
+                .list(&ListOptions::new("recipient"))?
+                .entries
+                .len(),
+            1
+        );
+        goals.note(
+            &format!("{second:x}"),
+            "blocker cleared",
+            faculties::goals::NoteOptions {
+                supersedes: &[format!("{blocker_id:x}")],
+                ..Default::default()
+            },
+        )?;
+        for at in [NOW + 64, NOW + 65] {
+            watch.tick(&storage, &revision, "observer", "recipient", at)?;
+        }
+        assert_eq!(
+            Message::with_storage(storage.clone())
+                .list(&ListOptions::new("recipient"))?
+                .entries
+                .len(),
+            2
+        );
         storage.close()?;
         Ok(())
     }
