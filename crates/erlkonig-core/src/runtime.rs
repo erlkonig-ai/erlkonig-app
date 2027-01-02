@@ -108,6 +108,7 @@ pub struct Runtime {
     node: SharedNode,
     shared_pile: Option<shared_pile::SharedPile>,
     shared_storage: faculties::storage::Storage,
+    faculty_runtime: Arc<crate::loaded_faculty::WorkspaceFacultyRuntime>,
     discord_storage: Option<faculties::storage::Storage>,
     periodic_storage: Option<faculties::storage::Storage>,
     #[cfg(feature = "wemm")]
@@ -773,6 +774,18 @@ impl Runtime {
             }
             storage
         });
+        let rust_dep_kits = Arc::new(std::sync::RwLock::new(initial_rust_dep_kits));
+        let node_trust = node.clone();
+        let faculty_runtime = Arc::new(
+            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
+                Arc::new(move || {
+                    with_node(&node_trust, NodeStore::config)?
+                        .trusted_faculty_collections()
+                }),
+            )
+            .with_local_cache_dir(layout.dir.join("faculty-cache"))
+            .with_rust_dep_kits(rust_dep_kits.clone()),
+        );
         let mut app = Self {
             binding,
             status,
@@ -794,7 +807,8 @@ impl Runtime {
             protected_access: crate::protected_access::ProtectedAccessBridge::default(),
             local_import: crate::local_import::LocalImport::default(),
             tool_gate: resolved_tool_gate,
-            rust_dep_kits: Arc::new(std::sync::RwLock::new(initial_rust_dep_kits)),
+            rust_dep_kits: rust_dep_kits.clone(),
+            faculty_runtime: faculty_runtime.clone(),
             rustc_analyzer: Arc::new(std::sync::RwLock::new(initial_rustc_analyzer)),
             workers: Vec::new(),
             viewer_workers: Vec::new(),
@@ -840,7 +854,6 @@ impl Runtime {
         let protected_access = app.protected_access.clone();
         let local_import = app.local_import.clone();
         let tool_gate = app.tool_gate.clone();
-        let rust_dep_kits = app.rust_dep_kits.clone();
         let rustc_analyzer = app.rustc_analyzer.clone();
         let mcp_url = app.status().mcp_url.context("local MCP address")?;
         crate::paths::write_loopback_endpoint(&app.endpoint_file, &mcp_url)
@@ -849,20 +862,8 @@ impl Runtime {
         let excluded = control.excluded_builtin_tools();
         let hosted_storage = shared_storage.clone();
         let hosted_authority = hosted_mcp.clone();
-        let faculty_cache_dir = layout.dir.join("faculty-cache");
         let mcp_tool_changes = tool_list_changes.clone();
         let controller_tool_changes = tool_list_changes;
-        let node_trust = node.clone();
-        let faculty_runtime = Arc::new(
-            crate::loaded_faculty::WorkspaceFacultyRuntime::with_dynamic_host_trusted(
-                Arc::new(move || {
-                    with_node(&node_trust, NodeStore::config)?
-                        .trusted_faculty_collections()
-                }),
-            )
-            .with_local_cache_dir(faculty_cache_dir)
-            .with_rust_dep_kits(rust_dep_kits.clone()),
-        );
         #[cfg(feature = "embedded-drive")]
         let resident_faculties = faculty_runtime.clone();
         let periodic_faculty_runtime = faculty_runtime.clone();
@@ -1187,6 +1188,8 @@ impl Runtime {
         let node = crate::faculties_browser::ViewerNode {
             node: self.node.clone(), shutdown: self.stop.subscribe(),
             interests: self.viewer_interests.clone(),
+            storage: self.shared_storage.clone(),
+            faculty_runtime: self.faculty_runtime.clone(),
         };
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completion = done.clone();
@@ -3515,6 +3518,9 @@ mod tests {
             ).unwrap()),
             shared_pile: None,
             shared_storage, hosted_mcp,
+            faculty_runtime: Arc::new(
+                crate::loaded_faculty::WorkspaceFacultyRuntime::with_host_trusted_collections([]),
+            ),
             discord_storage: None,
             periodic_storage: None,
             #[cfg(feature = "wemm")]
@@ -3536,10 +3542,12 @@ mod tests {
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
             let owner = node.clone();
+            let loader = runtime.faculty_runtime.clone();
             let (started, ready) = mpsc::channel();
             let (release, wait) = mpsc::channel();
             let worker = runtime.spawn_faculties(cancelled.clone(), move |viewer| {
                 assert!(Arc::ptr_eq(&owner, &viewer.node));
+                assert!(Arc::ptr_eq(&loader, &viewer.faculty_runtime));
                 started.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert!(worker_cancelled.load(Ordering::Acquire));
