@@ -39,6 +39,7 @@ const SYM_SHOW: &str = "erlkonig_files_show";
 const SYM_TAG: &str = "erlkonig_files_tag";
 const SYM_SEARCH: &str = "erlkonig_files_search";
 const SYM_IMPORTS: &str = "erlkonig_files_imports";
+const SYM_IMPORTS_VIEW: &str = "erlkonig_files_imports_view";
 const SYM_TREE: &str = "erlkonig_files_tree";
 const SYM_RESOLVE: &str = "erlkonig_files_resolve";
 const SYM_DIFF: &str = "erlkonig_files_diff";
@@ -892,10 +893,10 @@ fn files_guest_refuses_invalid_args_and_read_only_pin() {
     assert!(fx.call_guest(SYM_LIST, false, &json!({})).is_ok());
 }
 
-#[test]
-fn files_guest_compiles_with_default_rust_dep_kit_and_runs() {
-    let mut fx = FilesFixture::new();
-
+fn compile_files_guest(
+    fx: &FilesFixture,
+    lib_src: String,
+) -> crate::faculty_artifact::CompiledArtifact {
     let rust_tc = RustToolchain::discover().unwrap();
     let guests_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guests");
     let target_dir = std::env::var_os("ERLKONIG_GUEST_TARGET_DIR")
@@ -909,7 +910,6 @@ fn files_guest_compiles_with_default_rust_dep_kit_and_runs() {
     )
     .expect("build default erlkonig-guest RustDepKit");
 
-    let lib_src = std::fs::read_to_string(guests_dir.join("files/src/lib.rs")).unwrap();
     let h_lib = fx
         .storage
         .with_store(|store, _, _| {
@@ -935,18 +935,133 @@ fn files_guest_compiles_with_default_rust_dep_kit_and_runs() {
     let inputs =
         rust_build_input_resource(&rust_tc.version, &rust_tc.target_triple, &spec).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let compiled = compile_verified_sources(
+    compile_verified_sources(
         &rust_tc,
         inputs,
         &spec,
         &[("lib.rs", lib_src)],
         scratch.path(),
     )
-    .expect("compile files guest via default erlkonig-guest RustDepKit");
+    .expect("compile files guest via default erlkonig-guest RustDepKit")
+}
 
-    fx.guest =
-        LoadedFaculty::load_verified_bytes(inputs, compiled.artifact_resource, &compiled.bytes)
-            .unwrap();
+const FILES_SOURCE: &str = include_str!("../../../../guests/files/src/lib.rs");
+
+#[test]
+fn files_imports_view_follows_pinned_guest_and_rolls_back() -> Result<()> {
+    let fx = FilesFixture::new();
+    let invoice = |bytes: &[u8], time| {
+        let (file, _) = fx.add_file("invoice.txt", "text/plain", bytes);
+        let folder = fx.add_dir("Suppliers", &[file]);
+        let root = fx.add_dir("Rechnungen", &[folder]);
+        let import = fx.add_import(root, "/archive/Rechnungen", time, &[]);
+        (import, root)
+    };
+    let dec = invoice(b"draft", 4_007_707_200);
+    let jan = invoice(b"final", 4_007_793_600);
+    assert_ne!(dec.0, jan.0);
+    assert_ne!(dec.1, jan.1);
+    // Neither the path nor the human-readable tree distinguishes these roots.
+    let tree = |id: Id| fx.call_guest(SYM_TREE, false, &json!({"id": format!("{id:x}")}));
+    assert_eq!(tree(dec.0)?.text, tree(jan.0)?.text);
+
+    // One workspace, one collection, one runtime. Only the selection changes.
+    let collection = fx.files_source;
+    let storage = fx.storage.clone().with_collections(BTreeMap::from([
+        (FILES, collection.handle()),
+        (FACULTY_SCOPE_ID, collection.handle()),
+        (FACULTY_SELECTION_SCOPE_ID, collection.handle()),
+    ]));
+    let runtime = WorkspaceFacultyRuntime::with_host_trusted_collections([collection.handle()]);
+    let publish = |source: String| -> Result<_> {
+        let image = compile_files_guest(&fx, source);
+        let inputs = hex::encode(image.build_inputs.as_bytes());
+        let artifact = hex::encode(image.artifact_resource.as_bytes());
+        let revision = publish_tool_revision(
+            &storage,
+            collection,
+            "files_imports",
+            "List stored imports.",
+            r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            &[FILES],
+            SYM_IMPORTS,
+            None,
+            Some(&ArtifactPublish {
+                bytes: &image.bytes,
+                build_input_digest: &inputs,
+                artifact_digest: &artifact,
+                target: crate::HOST_TARGET,
+                toolchain: None,
+            }),
+            &[],
+        )?;
+        Ok((revision, inputs, artifact))
+    };
+    let visible = publish(FILES_SOURCE.to_owned())?;
+    // This revision still exports all eight tools, but has no companion at
+    // the agreed symbol. Both artifacts stay in the same store throughout.
+    let plain = publish(FILES_SOURCE.replace(SYM_IMPORTS_VIEW, "other_view"))?;
+    assert_ne!(visible.2, plain.2);
+    let select = |(revision, inputs, artifact): &(Id, String, String), previous: &[Id]| {
+        select_workspace_tool_pinned(
+            &storage, collection, "files_imports", *revision, inputs, artifact, previous,
+        )
+    };
+    let view = || {
+        let snapshot = storage.with_store(|store, _, _| Ok(store.snapshot()?))?;
+        let facts = stored_canonical_facts_view(&snapshot, collection)?;
+        files_view(&runtime, fx.guest_host.workspace_id(), &storage, &facts, &snapshot)
+    };
+    let first = select(&visible, &[])?;
+    let original = view()?.expect("selected companion");
+    assert_eq!((original.selection_id, original.revision_id), (first, visible.0));
+    assert_eq!(original.rows.len(), 2);
+    for (row, expected, date) in [
+        (&original.rows[0], jan, "2027-01-01"),
+        (&original.rows[1], dec, "2026-12-31"),
+    ] {
+        assert_eq!((row.import, row.root), expected);
+        assert_eq!(row.label, format!("{date}  /archive/Rechnungen"));
+    }
+    let second = select(&plain, &[first])?;
+    assert!(view()?.is_none());
+    let third = select(&visible, &[second])?;
+    let restored = view()?.expect("restored companion");
+    assert_ne!(first, third);
+    assert_eq!((restored.selection_id, restored.revision_id), (third, visible.0));
+    assert_eq!(original.rows, restored.rows);
+
+    // Same root on different imports. Keep the newest twenty even when the
+    // newest path would split a UTF-8 character at the byte limit.
+    let long_path = format!("/x{}", "🌱".repeat(1100));
+    let mut ids = Vec::new();
+    for i in 1..=21 {
+        ids.push(fx.add_import(jan.1, &long_path, 4_007_793_600 + i, &[]));
+    }
+    let page = view()?.unwrap();
+    assert_eq!(page.rows.len(), 20);
+    for (row, import) in page.rows.iter().zip(ids.iter().rev()) {
+        assert_eq!((row.import, row.root), (*import, jan.1));
+        assert!(row.label.ends_with("🌱…") && row.label.len() <= 4096);
+    }
+    Ok(())
+}
+
+#[test]
+fn files_guest_compiles_with_default_rust_dep_kit_and_runs() {
+    let mut fx = FilesFixture::new();
+    let compiled = compile_files_guest(&fx, FILES_SOURCE.to_owned());
+
+    fx.guest = LoadedFaculty::load_verified_bytes(
+        compiled.build_inputs,
+        compiled.artifact_resource,
+        &compiled.bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        fx.guest.export_kind(SYM_IMPORTS_VIEW),
+        Some(FacultyExportKind::HostBytes)
+    );
 
     let (fid, _) = fx.add_file("kit.txt", "text/plain", b"kit payload");
     let imp = fx.add_import(fid, "/kit/kit.txt", 4_006_929_637, &["kit"]);

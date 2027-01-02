@@ -66,6 +66,7 @@ erlkonig_guest::export_faculty! {
     "erlkonig_files_tag" => tool_tag,
     "erlkonig_files_search" => tool_search,
     "erlkonig_files_imports" => tool_imports,
+    "erlkonig_files_imports_view" => imports_view,
     "erlkonig_files_tree" => tool_tree,
     "erlkonig_files_resolve" => tool_resolve,
     "erlkonig_files_diff" => tool_diff,
@@ -1081,6 +1082,59 @@ fn tool_imports(host: &Host) -> Result<String, String> {
         );
     }
     Ok(output)
+}
+
+/// Companion of files_imports, not a separate tool. Only the host opens a root.
+fn imports_view(host: &Host) -> Result<String, String> {
+    use std::cmp::Reverse;
+
+    host.only_arguments(&[])?;
+    let space = host.facts(DEFAULT_SCOPE_ID);
+    let texts = host.texts();
+    // Same typed readings and tie order as the Files browser. Only keep the
+    // newest page for this invocation, before fetching any path text.
+    const ROW_LIMIT: usize = 20;
+    const LABEL_BYTES: usize = 4096;
+    let mut newest = BTreeSet::new();
+    for (import, time, path, root) in find!(
+        (import: Id, time: Inline<NsTAIInterval>, path: TextHandle, root: Id),
+        pattern!(&space, [{ ?import @
+            metadata::tag: &KIND_IMPORT,
+            file::imported_at: ?time,
+            file::source_path: ?path,
+            file::root: ?root,
+        }])
+    ) {
+        let interval: Result<(i128, i128), _> = time.try_from_inline();
+        let Ok((start, _)) = interval else { continue };
+        newest.insert((Reverse(start), Reverse(import), path.raw, root));
+        if newest.len() > ROW_LIMIT {
+            newest.pop_last();
+        }
+    }
+
+    for (Reverse(start), Reverse(import), path, root) in newest {
+        let bytes = texts
+            .try_get_raw(path)
+            .map_err(|e| format!("read import path: {e:?}"))?;
+        let path = bytes
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b.as_ref()).ok())
+            .unwrap_or("(path unavailable)");
+        let mut label = format!("{}  ", format_date(start));
+        if path.len() > LABEL_BYTES - label.len() {
+            let mut end = LABEL_BYTES - label.len() - '…'.len_utf8();
+            while !path.is_char_boundary(end) {
+                end -= 1;
+            }
+            label.push_str(&path[..end]);
+            label.push('…');
+        } else {
+            label.push_str(path);
+        }
+        host.view_file(import, root, &label)?;
+    }
+    Ok(String::new())
 }
 
 fn tool_tree(host: &Host) -> Result<String, String> {
