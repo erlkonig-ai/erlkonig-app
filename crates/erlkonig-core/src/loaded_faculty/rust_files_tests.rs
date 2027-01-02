@@ -964,6 +964,9 @@ fn files_imports_view_follows_pinned_guest_and_rolls_back() -> Result<()> {
     // Neither the path nor the human-readable tree distinguishes these roots.
     let tree = |id: Id| fx.call_guest(SYM_TREE, false, &json!({"id": format!("{id:x}")}));
     assert_eq!(tree(dec.0)?.text, tree(jan.0)?.text);
+    // A newer import may arrive before its root. It must not blank both
+    // usable rows by offering an action the host cannot substantiate.
+    fx.add_import(genid().id, "/pending", 4_007_793_700, &[]);
 
     // One workspace, one collection, one runtime. Only the selection changes.
     let collection = fx.files_source;
@@ -1007,13 +1010,14 @@ fn files_imports_view_follows_pinned_guest_and_rolls_back() -> Result<()> {
             &storage, collection, "files_imports", *revision, inputs, artifact, previous,
         )
     };
-    let view = || {
-        let snapshot = storage.with_store(|store, _, _| Ok(store.snapshot()?))?;
-        let facts = stored_canonical_facts_view(&snapshot, collection)?;
-        files_view(&runtime, fx.guest_host.workspace_id(), &storage, &facts, &snapshot)
+    let observe = || storage.with_store(|store, _, _| Ok(store.snapshot()?));
+    let view = |snapshot: &faculties::storage::FacultySnapshot| {
+        let facts = stored_canonical_facts_view(snapshot, collection)?;
+        files_view(&runtime, fx.guest_host.workspace_id(), &storage, &facts, snapshot)
     };
     let first = select(&visible, &[])?;
-    let original = view()?.expect("selected companion");
+    let before = observe()?;
+    let original = view(&before)?.expect("selected companion");
     assert_eq!((original.selection_id, original.revision_id), (first, visible.0));
     assert_eq!(original.rows.len(), 2);
     for (row, expected, date) in [
@@ -1024,9 +1028,11 @@ fn files_imports_view_follows_pinned_guest_and_rolls_back() -> Result<()> {
         assert_eq!(row.label, format!("{date}  /archive/Rechnungen"));
     }
     let second = select(&plain, &[first])?;
-    assert!(view()?.is_none());
+    assert!(view(&observe()?)?.is_none());
     let third = select(&visible, &[second])?;
-    let restored = view()?.expect("restored companion");
+    // Both ends name the same revision, but the first selection is stale.
+    assert!(view(&before).is_err());
+    let restored = view(&observe()?)?.expect("restored companion");
     assert_ne!(first, third);
     assert_eq!((restored.selection_id, restored.revision_id), (third, visible.0));
     assert_eq!(original.rows, restored.rows);
@@ -1038,7 +1044,7 @@ fn files_imports_view_follows_pinned_guest_and_rolls_back() -> Result<()> {
     for i in 1..=21 {
         ids.push(fx.add_import(jan.1, &long_path, 4_007_793_600 + i, &[]));
     }
-    let page = view()?.unwrap();
+    let page = view(&observe()?)?.unwrap();
     assert_eq!(page.rows.len(), 20);
     for (row, import) in page.rows.iter().zip(ids.iter().rev()) {
         assert_eq!((row.import, row.root), (*import, jan.1));

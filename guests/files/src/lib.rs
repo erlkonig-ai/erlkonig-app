@@ -21,7 +21,7 @@ use erlkonig_guest::{Host, HostTexts};
 use triblespace::core::id::Id;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
-use triblespace::macros::{entity, exists, find, id_hex, pattern};
+use triblespace::macros::{and, entity, exists, find, id_hex, or, pattern};
 use triblespace::prelude::{
     attributes,
     blobencodings::{RawBytes, UTF8String},
@@ -1098,12 +1098,19 @@ fn imports_view(host: &Host) -> Result<String, String> {
     let mut newest = BTreeSet::new();
     for (import, time, path, root) in find!(
         (import: Id, time: Inline<NsTAIInterval>, path: TextHandle, root: Id),
-        pattern!(&space, [{ ?import @
-            metadata::tag: &KIND_IMPORT,
-            file::imported_at: ?time,
-            file::source_path: ?path,
-            file::root: ?root,
-        }])
+        and!(
+            pattern!(&space, [{ ?import @
+                metadata::tag: &KIND_IMPORT,
+                file::imported_at: ?time,
+                file::source_path: ?path,
+                file::root: ?root,
+            }]),
+            // A root whose own facts have not arrived has no OPEN action yet.
+            or!(
+                pattern!(&space, [{ ?root @ metadata::tag: &KIND_FILE }]),
+                pattern!(&space, [{ ?root @ metadata::tag: &KIND_DIRECTORY }]),
+            )
+        )
     ) {
         let interval: Result<(i128, i128), _> = time.try_from_inline();
         let Ok((start, _)) = interval else { continue };
