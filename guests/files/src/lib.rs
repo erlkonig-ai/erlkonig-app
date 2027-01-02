@@ -21,7 +21,8 @@ use erlkonig_guest::{Host, HostTexts};
 use triblespace::core::id::Id;
 use triblespace::core::metadata;
 use triblespace::core::query::TriblePattern;
-use triblespace::macros::{and, entity, exists, find, id_hex, or, pattern};
+use triblespace::macros::{entity, exists, find, id_hex, pattern};
+use triblespace::prelude::{and, or};
 use triblespace::prelude::{
     attributes,
     blobencodings::{RawBytes, UTF8String},
