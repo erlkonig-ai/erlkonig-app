@@ -11,7 +11,7 @@ use erlkonig_core::{
     workspace::Workspace,
 };
 use faculties::viewer::{self, Host, HostAction, Target};
-use faculties::widgets::storage::WorkspaceObservation;
+use faculties::widgets::storage::{WidgetReader, WorkspaceObservation};
 use faculties::widgets::{SourceKey, WidgetContext};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -269,8 +269,11 @@ fn observe(
         }).map_err(|_| "These views are unavailable on this device. Waiting for local data.".to_owned())?;
         // The guest runs on this worker, outside the node borrow. Its rows
         // and any subsequent Open share the same immutable Files observation.
-        let files_view = if let Some(files) = data.loaded_context().dataset(SourceKey::Files) {
-            match node.files_view(choice, files.facts, files.reader, &tracker, cancelled) {
+        let files_view = if let Some(files) = data.loaded_context().dataset(SourceKey::Files)
+            && let WidgetReader::Resident(reader) = files.reader
+        {
+            let snapshot = reader.clone().into_inner();
+            match node.files_view(choice, files.facts, &snapshot, &reader.tracker(), cancelled) {
                 Ok(view) => view.map(Arc::new),
                 Err(_) => {
                     result.files_view_unavailable = true;
